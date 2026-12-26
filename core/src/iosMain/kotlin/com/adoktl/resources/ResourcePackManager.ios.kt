@@ -18,7 +18,7 @@ object IosPackIO {
 }
 
 actual object ResourcePackManager {
-    private val bundledRoot = requireNotNull(NSBundle.mainBundle.resourcePath) + "/adoktl/"
+    private val bundledRoot = requireNotNull(NSBundle.mainBundle.resourcePath) + "/adoktl-resources/"
     private const val INDEX = "adoktl-resources.index"
     private const val ACTIVE = "adoktl.resourceSlot"
     private val store = NSHomeDirectory() + "/Library/Application Support/adoktl"

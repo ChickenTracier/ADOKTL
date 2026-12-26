@@ -17,6 +17,11 @@ sh ./gradlew :platform:ios:syncIosResources :platform:ios:compileMetalShaders \
     :platform:ios:embedAndSignAppleFrameworkForXcode
 
 bundle="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+resources="$bundle/adoktl-resources"
+# On case-insensitive volumes the old resource directory occupies the executable's path.
+if [ -f "$bundle/adoktl/adoktl-resources.index" ] && [ ! -L "$bundle/adoktl" ] && [ ! -e "$resources" ]; then
+    mv "$bundle/adoktl" "$resources"
+fi
 mkdir -p "$bundle/shaders"
-rsync -a --delete platform/ios/build/bundle/adoktl/ "$bundle/adoktl/"
+rsync -a --delete platform/ios/build/bundle/adoktl/ "$resources/"
 rsync -a --delete --include='*.metal' --exclude='*' platform/ios/build/metal/ "$bundle/shaders/"
