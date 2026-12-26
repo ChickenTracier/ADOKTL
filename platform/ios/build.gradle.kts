@@ -5,6 +5,7 @@ plugins {
 }
 
 kotlin {
+    jvm()
     listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
         target.binaries.framework {
             baseName = "AdoktlKit"
@@ -12,7 +13,14 @@ kotlin {
         }
     }
 
+    applyDefaultHierarchyTemplate()
     sourceSets {
+        val jvmMain by getting {
+            dependencies {
+                implementation(project(":render"))
+                implementation(compose.runtime)
+            }
+        }
         val iosMain by getting {
             dependencies {
                 implementation(project(":core"))
@@ -36,5 +44,22 @@ val syncIosResources by tasks.registering {
     outputs.dir(destination)
     doLast {
         AdoktlPackaging.syncUnpackedResources(assets, strings, tag, destination.get().asFile)
+    }
+}
+
+val compileMetalShaders by tasks.registering(JavaExec::class) {
+    val compilation = kotlin.targets.getByName("jvm").compilations.getByName("main")
+    classpath(compilation.output.allOutputs, compilation.runtimeDependencyFiles)
+    mainClass.set("com.adoktl.ios.MetalShadersKt")
+    val output = layout.buildDirectory.dir("metal")
+    inputs.property("sourcesOnly", providers.gradleProperty("ios.shaderSourcesOnly").isPresent)
+    outputs.dir(output)
+    args(output.get().asFile.absolutePath)
+    doFirst {
+        output.get().asFile.listFiles()?.filter { it.extension == "metal" }?.forEach { it.delete() }
+    }
+    if (providers.gradleProperty("ios.shaderSourcesOnly").isPresent) {
+        args("--sources-only")
+        outputs.upToDateWhen { false }
     }
 }

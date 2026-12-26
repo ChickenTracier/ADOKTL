@@ -1,0 +1,199 @@
+import AdoktlKit
+import MetalKit
+
+private struct ImageBinding {
+    let texture: MTLTexture
+    let sampler: MTLSamplerState
+}
+
+final class MetalRenderer: NSObject, MetalDriver, MTKViewDelegate {
+    let view: MTKView
+    private let gpu: MTLDevice
+    private let queue: MTLCommandQueue
+    private var command: MTLCommandBuffer?
+    private var encoder: MTLRenderCommandEncoder?
+    private var drawable: CAMetalDrawable?
+    private var functions = [String: MTLFunction]()
+    private var samplers = [Int: MTLSamplerState]()
+    private lazy var white = texture(width: 1, height: 1, pixels: Data(repeating: 255, count: 4),
+                                     format: "RGBA8", linear: true, clamp: true) as! ImageBinding
+    var loop: FrameLoop?
+
+    override init() {
+        let device = MTLCreateSystemDefaultDevice()!
+        gpu = device
+        queue = device.makeCommandQueue()!
+        view = MTKView(frame: .zero, device: device)
+        super.init()
+        view.framebufferOnly = false
+        view.colorPixelFormat = .bgra8Unorm
+        view.delegate = self
+        view.isPaused = true
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard let loop = loop, let frame = view.currentDrawable else { return }
+        drawable = frame
+        loop.frame(width: Int32(frame.texture.width), height: Int32(frame.texture.height),
+                   timestamp: CACurrentMediaTime())
+        drawable = nil
+    }
+
+    func upload(bytes: Data) -> Any {
+        bytes.withUnsafeBytes { gpu.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)! }
+    }
+
+    func texture(width: Int32, height: Int32, pixels: Data?, format: String, linear: Bool, clamp: Bool) -> Any {
+        let pixelFormat: MTLPixelFormat
+        switch format {
+        case "target": pixelFormat = .bgra8Unorm
+        case "RGBA8_SRGB": pixelFormat = .rgba8Unorm_srgb
+        case "R8": pixelFormat = .r8Unorm
+        default: pixelFormat = .rgba8Unorm
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
+            width: Int(width), height: Int(height), mipmapped: false)
+        desc.usage = pixels == nil ? [.shaderRead, .renderTarget] : .shaderRead
+        let image = gpu.makeTexture(descriptor: desc)!
+        if let pixels = pixels {
+            let row = image.width * (format == "R8" ? 1 : 4)
+            precondition(pixels.count >= row * image.height)
+            pixels.withUnsafeBytes {
+                image.replace(region: MTLRegionMake2D(0, 0, image.width, image.height),
+                              mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: row)
+            }
+        }
+        let key = (linear ? 1 : 0) + (clamp ? 2 : 0)
+        if samplers[key] == nil {
+            let sampler = MTLSamplerDescriptor()
+            sampler.minFilter = linear ? .linear : .nearest
+            sampler.magFilter = sampler.minFilter
+            sampler.sAddressMode = clamp ? .clampToEdge : .repeat
+            sampler.tAddressMode = sampler.sAddressMode
+            samplers[key] = gpu.makeSamplerState(descriptor: sampler)
+        }
+        return ImageBinding(texture: image, sampler: samplers[key]!)
+    }
+
+    private func shader(_ name: String) -> MTLFunction {
+        if let cached = functions[name] { return cached }
+        do {
+            let url = Bundle.main.url(forResource: name, withExtension: "metal", subdirectory: "shaders")!
+            let library = try gpu.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+            let function = library.makeFunction(name: "main0")!
+            functions[name] = function
+            return function
+        } catch {
+            fatalError("Metal shader \(name): \(error)")
+        }
+    }
+
+    func pipeline(vertex: String, fragment: String, blend: String, layout: Data) -> Any {
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = shader(vertex + ".vert")
+        desc.fragmentFunction = shader(fragment + ".frag")
+        let vertices = MTLVertexDescriptor()
+        let formats: [MTLVertexFormat] = [.invalid, .float, .float2, .float3, .float4]
+        layout.withUnsafeBytes { raw in
+            let fields = raw.bindMemory(to: Int32.self).map(Int.init)
+            for i in stride(from: 0, to: fields.count, by: 5) {
+                let slot = fields[i]
+                let stream = vertices.layouts[slot]!
+                stream.stride = fields[i + 1]
+                stream.stepFunction = slot == 1 ? .perVertex : .perInstance
+                stream.stepRate = 1
+                let attribute = vertices.attributes[fields[i + 2]]!
+                attribute.format = formats[fields[i + 3]]
+                attribute.offset = fields[i + 4]
+                attribute.bufferIndex = slot
+            }
+        }
+        desc.vertexDescriptor = vertices
+        let color = desc.colorAttachments[0]!
+        color.pixelFormat = view.colorPixelFormat
+        color.isBlendingEnabled = blend != "OPAQUE"
+        color.sourceRGBBlendFactor = .one
+        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        color.sourceAlphaBlendFactor = .one
+        color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        switch blend {
+        case "ALPHA": color.sourceRGBBlendFactor = .sourceAlpha
+        case "ADDITIVE":
+            color.sourceRGBBlendFactor = .sourceAlpha
+            color.destinationRGBBlendFactor = .one
+        case "SCREEN":
+            color.sourceRGBBlendFactor = .oneMinusDestinationColor
+            color.destinationRGBBlendFactor = .one
+        case "MULTIPLY":
+            color.sourceRGBBlendFactor = .destinationColor
+            color.destinationRGBBlendFactor = .zero
+        default: break
+        }
+        do {
+            return try gpu.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            fatalError("Metal pipeline \(vertex)/\(fragment): \(error)")
+        }
+    }
+
+    func begin() {
+        command = queue.makeCommandBuffer()
+    }
+
+    private func image(_ target: Any?) -> MTLTexture {
+        (target as? ImageBinding)?.texture ?? drawable!.texture
+    }
+
+    func pass(target: Any?, clear: Bool, red: Float, green: Float, blue: Float, alpha: Float) {
+        encoder?.endEncoding()
+        let pass = MTLRenderPassDescriptor()
+        let color = pass.colorAttachments[0]!
+        color.texture = image(target)
+        color.loadAction = clear ? .clear : .load
+        color.storeAction = .store
+        color.clearColor = MTLClearColorMake(Double(red), Double(green), Double(blue), Double(alpha))
+        encoder = command!.makeRenderCommandEncoder(descriptor: pass)!
+        for unit in 1...10 { bindTexture(image: white, slot: Int32(unit)) }
+    }
+
+    func copyImage(source: Any?, destination: Any?) {
+        encoder?.endEncoding()
+        encoder = nil
+        let src = image(source)
+        let dst = image(destination)
+        let blit = command!.makeBlitCommandEncoder()!
+        blit.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                  sourceSize: MTLSize(width: min(src.width, dst.width), height: min(src.height, dst.height), depth: 1),
+                  to: dst, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
+        blit.endEncoding()
+    }
+
+    func bindTexture(image: Any, slot: Int32) {
+        let binding = image as! ImageBinding
+        encoder!.setFragmentTexture(binding.texture, index: Int(slot))
+        encoder!.setFragmentSamplerState(binding.sampler, index: Int(slot))
+    }
+
+    func draw(state: Any, vertices: Any, indices: Any, instances: Any?, params: Data, count: Int32, copies: Int32) {
+        let pass = encoder!
+        pass.setRenderPipelineState(state as! MTLRenderPipelineState)
+        pass.setVertexBuffer(vertices as? MTLBuffer, offset: 0, index: 1)
+        pass.setVertexBuffer(instances as? MTLBuffer, offset: 0, index: 2)
+        params.withUnsafeBytes {
+            pass.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
+            pass.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
+        }
+        pass.drawIndexedPrimitives(type: .triangle, indexCount: Int(count), indexType: .uint32,
+                                   indexBuffer: indices as! MTLBuffer, indexBufferOffset: 0, instanceCount: Int(copies))
+    }
+
+    func finish() {
+        encoder?.endEncoding()
+        encoder = nil
+        command!.present(drawable!)
+        command!.commit()
+        command = nil
+    }
+}
