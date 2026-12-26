@@ -6,7 +6,8 @@ import com.adoktl.render.gfx.VulkanFilterShaders
 import com.adoktl.render.gfx.VulkanShaders
 import java.io.File
 
-// Both APIs use the same depth range and framebuffer origin. Metal already has Y up in clip space.
+// Use the GLES effect bodies with the Vulkan catalog's explicit resource bindings.
+// Metal and Vulkan share a framebuffer origin and depth range. Metal clip Y points up.
 fun main(args: Array<String>) {
     val output = File(args.first()).apply { mkdirs() }
     fun runTool(vararg command: String) {
@@ -16,7 +17,12 @@ fun main(args: Array<String>) {
 
     fun compile(name: String, source: String) {
         val input = File(output, name)
-        val metalSource = source.replace("clip.y = -clip.y;", "").replace("-aPos.y", "aPos.y")
+        val metalSource = when {
+            name.endsWith(".vert") -> source.replace("clip.y = -clip.y;", "").replace("-aPos.y", "aPos.y")
+            name.startsWith("FILTER") -> source.replace("gl_FragCoord",
+                "vec4(gl_FragCoord.x, uScreenResolution.y - gl_FragCoord.y, gl_FragCoord.zw)")
+            else -> source
+        }
         input.writeText(metalSource)
         if ("--sources-only" in args) return
         runTool("glslangValidator", "-V", name, "-o", "$name.spv")
