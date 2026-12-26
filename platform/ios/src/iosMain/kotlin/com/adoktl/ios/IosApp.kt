@@ -2,13 +2,18 @@
 
 package com.adoktl.ios
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.viewinterop.UIKitView
@@ -18,8 +23,9 @@ import com.adoktl.audio.PcmMixer
 import com.adoktl.level.LevelParser
 import com.adoktl.play.LevelLoadCoordinator
 import com.adoktl.play.LevelPlayer
-import com.adoktl.play.resolvePlaybackElapsed
 import com.adoktl.play.PlayState
+import com.adoktl.play.TimelineOverview
+import com.adoktl.play.resolvePlaybackElapsed
 import com.adoktl.render.gfx.*
 import com.adoktl.render.scene.SceneRenderer
 import com.adoktl.resources.IosPackIO
@@ -29,6 +35,7 @@ import com.adoktl.ui.ADOKTLApp
 import com.adoktl.ui.FilePickResult
 import com.adoktl.ui.GameControls
 import com.adoktl.ui.LevelEntry
+import com.adoktl.ui.TimelinePanel
 import com.adoktl.ui.i18n.LocalStrings
 import com.adoktl.util.IosHttp
 import kotlinx.cinterop.addressOf
@@ -205,7 +212,10 @@ fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
         },
         gameViewFactory = { json, directory, _, _, controls ->
             val session = remember(json, directory, controls) { Session(host, json, controls) }
-            UIKitView(factory = { host.surface() }, modifier = Modifier.fillMaxSize())
+            Column(Modifier.fillMaxSize()) {
+                UIKitView(factory = { host.surface() }, modifier = Modifier.fillMaxWidth().weight(1f))
+                if (controls.showTimeline && !controls.isFullscreen) session.Timeline()
+            }
             LaunchedEffect(session) {
                 session.prepare(directory?.let { folders[it] })
                 host.animate(session)
@@ -220,6 +230,13 @@ fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
     )
 }
 
+private data class TimelinePosition(
+    val time: Double,
+    val tile: Int,
+    val state: PlayState,
+    val manual: Boolean
+)
+
 private class Session(private val host: IosHost, json: String, private val controls: GameControls) : FrameLoop {
     private val device = MetalDevice(host)
     private val renderer = SceneRenderer(device)
@@ -230,35 +247,72 @@ private class Session(private val host: IosHost, json: String, private val contr
     private var clockStart: Long? = null
     private var audioStart = 0L
     private var scrubbing = false
+    private var overview by mutableStateOf<TimelineOverview?>(null)
+    private var timelinePosition by mutableStateOf(TimelinePosition(0.0, 0, PlayState.IDLE, false))
+    private var timelineCollapsed by mutableStateOf(true)
+    private var lastTimelineUpdate = 0.0
     override val playing: Boolean get() = !scrubbing && player.state == PlayState.PLAYING
 
     init {
         controls.togglePause = {
+            scrubbing = false
             when (player.state) {
                 PlayState.PLAYING -> player.pause()
                 PlayState.PAUSED -> player.resume()
+                PlayState.IDLE -> player.start(manual = player.manualMode, fromTime = player.elapsed)
                 else -> player.start(manual = player.manualMode)
             }
             resetClock()
         }
         controls.restart = {
+            scrubbing = false
             player.start(manual = player.manualMode)
             resetClock()
         }
-        controls.seekTo = { time, dragging ->
-            scrubbing = dragging
-            player.seekToLevelTime(time)
-            resetClock()
-        }
+        controls.seekTo = ::seek
         controls.stepTile = { delta ->
             val chart = player.chart
             if (chart.count > 0) {
                 val tile = (player.currentTile + delta).coerceIn(0, chart.count - 1)
-                player.seekToLevelTime(chart.tileStartTimes[tile])
-                resetClock()
+                seek(chart.tileStartTimes[tile], dragging = false)
             }
         }
-        controls.setManual = { player.manualMode = it }
+        controls.setManual = {
+            player.manualMode = it
+            updateTimelinePosition()
+        }
+    }
+
+    @Composable
+    fun Timeline() {
+        val chart = overview ?: return
+        val position = timelinePosition
+        DisposableEffect(this) {
+            onDispose {
+                if (scrubbing) {
+                    scrubbing = false
+                    resetClock()
+                }
+            }
+        }
+        TimelinePanel(
+            overview = chart,
+            waveformPeaks = remember { FloatArray(0) },
+            currentTime = position.time,
+            totalDuration = chart.totalDuration,
+            currentTile = position.tile,
+            totalTiles = chart.tileCount,
+            playState = position.state,
+            manualMode = position.manual,
+            onTogglePlayPause = controls.togglePause,
+            onStopToPreview = ::stopToPreview,
+            onStepTile = controls.stepTile,
+            onSeek = controls.seekTo,
+            onToggleManual = controls.setManual,
+            collapsed = timelineCollapsed,
+            onToggleCollapse = { timelineCollapsed = !timelineCollapsed },
+            compactTransport = true
+        )
     }
 
     suspend fun prepare(folder: ChartFolder?) {
@@ -267,13 +321,16 @@ private class Session(private val host: IosHost, json: String, private val contr
         val level = player.level
         val settings = level.settings
         val (musicDelay, hitOrigin) = LevelLoadCoordinator.computeSyncTiming(level, player.chart)
-        track = withContext(Dispatchers.Default) {
+        val (audio, chart) = withContext(Dispatchers.Default) {
             val song = folder?.readSong(settings.songFilename.trim(), settings.song.trim())
             val hits = synthesizeLevelHits()
             host.makeTrack(song, hits, PcmMixer.SAMPLE_RATE_INT, settings.pitch / 100.0,
-                settings.volume / 100.0, musicDelay, hitOrigin)
+                settings.volume / 100.0, musicDelay, hitOrigin) to player.timelineOverview
         }
+        track = audio
         player.start()
+        updateTimelinePosition()
+        overview = chart
     }
 
     private suspend fun synthesizeLevelHits(): NSData? {
@@ -301,14 +358,33 @@ private class Session(private val host: IosHost, json: String, private val contr
     }
 
     private fun resetClock() {
-        track?.halt()
+        if (clockStart != null) track?.halt()
         clockStart = null
         lastTick = 0.0
         renderDelta = 0.0
+        updateTimelinePosition()
         host.redraw()
     }
 
+    private fun updateTimelinePosition() {
+        timelinePosition = TimelinePosition(player.timeInLevel, player.currentTile, player.state, player.manualMode)
+    }
+
+    private fun seek(time: Double, dragging: Boolean) {
+        if (!time.isFinite()) return
+        scrubbing = dragging
+        if (player.state == PlayState.FINISHED || player.state == PlayState.DEAD) player.stop()
+        player.seekToLevelTime(time.coerceIn(0.0, player.chart.totalDuration().coerceAtLeast(0.0)))
+        resetClock()
+    }
+
+    private fun stopToPreview() {
+        player.stop()
+        seek(0.0, dragging = false)
+    }
+
     override fun suspendPlayback() {
+        scrubbing = false
         if (player.state == PlayState.PLAYING) player.pause()
         resetClock()
     }
@@ -331,7 +407,11 @@ private class Session(private val host: IosHost, json: String, private val contr
     }
 
     override fun tap() {
-        if (player.manualMode) player.press() else controls.togglePause()
+        if (player.manualMode) {
+            player.press()
+            if (!playing) resetClock()
+            else updateTimelinePosition()
+        } else controls.togglePause()
     }
 
     override fun tick(timestamp: Double) {
@@ -339,6 +419,10 @@ private class Session(private val host: IosHost, json: String, private val contr
         lastTick = timestamp
         renderDelta = (renderDelta + dt).coerceAtMost(0.1)
         if (playing) advance(dt, timestamp)
+        if (controls.showTimeline && !controls.isFullscreen && timestamp - lastTimelineUpdate >= 1.0 / 15.0) {
+            updateTimelinePosition()
+            lastTimelineUpdate = timestamp
+        }
     }
 
     override fun frame(width: Int, height: Int) {
@@ -351,6 +435,7 @@ private class Session(private val host: IosHost, json: String, private val contr
     }
 
     fun close() {
+        scrubbing = false
         resetClock()
         track = null
         controls.togglePause = {}

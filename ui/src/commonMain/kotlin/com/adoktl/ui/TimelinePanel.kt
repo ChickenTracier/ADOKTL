@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -135,7 +136,8 @@ fun TimelinePanel(
     audioDuration: Double = 0.0,
     collapsed: Boolean = false,
     onToggleCollapse: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compactTransport: Boolean = false
 ) {
     val strings = LocalStrings.current
     val density = LocalDensity.current
@@ -214,7 +216,8 @@ fun TimelinePanel(
             onSeek = onSeek,
             onToggleManual = onToggleManual,
             onExpand = onToggleCollapse,
-            modifier = Modifier
+            modifier = Modifier,
+            compactTransport = compactTransport
         )
     } else {
     val rowCounts = overview?.laneRowCounts ?: intArrayOf(1, 1, 1, 1)
@@ -289,6 +292,7 @@ fun TimelinePanel(
                     .fillMaxWidth()
                     .height(44.dp)
                     .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .then(if (compactTransport) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1167,25 +1171,30 @@ private fun CollapsedTimelineBar(
     onSeek: (Double, Boolean) -> Unit,
     onToggleManual: (Boolean) -> Unit,
     onExpand: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compactTransport: Boolean = false
 ) {
     val strings = LocalStrings.current
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-    var lastCollapsedScrub by remember { mutableStateOf(currentTime) }
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .height(42.dp),
+            .height(if (compactTransport) 76.dp else 42.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (compactTransport) {
+                CollapsedTimelineSeekBar(
+                    currentTime, duration, onSeek,
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp).height(34.dp)
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxSize()
+                    .then(if (compactTransport) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1245,57 +1254,8 @@ private fun CollapsedTimelineBar(
                     )
                 }
 
-                Canvas(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(34.dp)
-                        .pointerInput(duration) {
-                            detectTapGestures { pos ->
-                                val frac = (pos.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                onSeek(frac * duration, false)
-                            }
-                        }
-                        .pointerInput(duration) {
-                            detectHorizontalDragGestures(
-                                onDragStart = { startPos ->
-                                    val frac = (startPos.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                    val t = frac * duration
-                                    lastCollapsedScrub = t
-                                    onSeek(t, true)
-                                },
-                                onDragEnd = { onSeek(lastCollapsedScrub, false) },
-                                onDragCancel = { onSeek(lastCollapsedScrub, false) },
-                                onHorizontalDrag = { change, _ ->
-                                    change.consume()
-                                    val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                    val t = frac * duration
-                                    lastCollapsedScrub = t
-                                    onSeek(t, true)
-                                }
-                            )
-                        }
-                ) {
-                    val barH = 4.dp.toPx()
-                    val y = (size.height - barH) * 0.5f
-                    val frac = (currentTime / max(0.1, duration)).toFloat().coerceIn(0f, 1f)
-                    val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
-                    drawRoundRect(
-                        color = trackColor,
-                        topLeft = Offset(0f, y),
-                        size = Size(size.width, barH),
-                        cornerRadius = radius
-                    )
-                    drawRoundRect(
-                        color = primaryColor,
-                        topLeft = Offset(0f, y),
-                        size = Size(size.width * frac, barH),
-                        cornerRadius = radius
-                    )
-                    drawCircle(
-                        color = TimelinePlayhead,
-                        radius = 5.dp.toPx(),
-                        center = Offset(size.width * frac, size.height * 0.5f)
-                    )
+                if (!compactTransport) {
+                    CollapsedTimelineSeekBar(currentTime, duration, onSeek, Modifier.weight(1f).height(34.dp))
                 }
 
                 Text(
@@ -1338,6 +1298,67 @@ private fun CollapsedTimelineBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CollapsedTimelineSeekBar(
+    currentTime: Double,
+    duration: Double,
+    onSeek: (Double, Boolean) -> Unit,
+    modifier: Modifier
+) {
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    var lastScrub by remember { mutableStateOf(currentTime) }
+
+    Canvas(
+        modifier = modifier
+            .pointerInput(duration) {
+                detectTapGestures { pos ->
+                    val frac = (pos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    onSeek(frac * duration, false)
+                }
+            }
+            .pointerInput(duration) {
+                detectHorizontalDragGestures(
+                    onDragStart = { startPos ->
+                        val frac = (startPos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        lastScrub = frac * duration
+                        onSeek(lastScrub, true)
+                    },
+                    onDragEnd = { onSeek(lastScrub, false) },
+                    onDragCancel = { onSeek(lastScrub, false) },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        lastScrub = frac * duration
+                        onSeek(lastScrub, true)
+                    }
+                )
+            }
+    ) {
+        val barH = 4.dp.toPx()
+        val y = (size.height - barH) * 0.5f
+        val frac = (currentTime / max(0.1, duration)).toFloat().coerceIn(0f, 1f)
+        val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+        drawRoundRect(
+            color = trackColor,
+            topLeft = Offset(0f, y),
+            size = Size(size.width, barH),
+            cornerRadius = radius
+        )
+        drawRoundRect(
+            color = primaryColor,
+            topLeft = Offset(0f, y),
+            size = Size(size.width * frac, barH),
+            cornerRadius = radius
+        )
+        drawCircle(
+            color = TimelinePlayhead,
+            radius = 5.dp.toPx(),
+            center = Offset(size.width * frac, size.height * 0.5f)
+        )
     }
 }
 
