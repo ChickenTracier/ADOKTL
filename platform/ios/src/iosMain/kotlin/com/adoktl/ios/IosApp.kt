@@ -44,13 +44,15 @@ import platform.UIKit.UIView
 import platform.UIKit.UIViewController
 
 interface FrameLoop {
-    fun frame(width: Int, height: Int, timestamp: Double)
+    val playing: Boolean
+    fun tick(timestamp: Double)
+    fun frame(width: Int, height: Int)
     fun tap()
     fun suspendPlayback()
 }
 
 interface SongTrack {
-    fun play(elapsed: Double)
+    fun play(elapsed: Double, lead: Double): Double
     fun halt()
     fun clock(): Double
 }
@@ -58,10 +60,15 @@ interface SongTrack {
 interface IosHost : MetalDriver {
     fun makeTrack(bytes: NSData, speed: Double, gain: Double, delay: Double): SongTrack?
     fun prepareHit(key: String, bytes: NSData)
-    fun playHit(key: String, gain: Double)
+    fun startHitClock(): Double
+    fun hitDeviceTime(): Double
+    fun scheduleHit(key: String, gain: Double, deviceTime: Double)
+    fun stopHits()
+    fun stopHitClock()
     fun clearHits()
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
+    fun redraw()
     fun pickLevel(receiver: LevelReceiver, folderOnly: Boolean)
     fun openLocalLevels(receiver: LevelReceiver)
     fun pickResource(receiver: ResourceReceiver)
@@ -218,12 +225,19 @@ private class Session(private val host: IosHost, json: String, private val contr
     private val device = MetalDevice(host)
     private val renderer = SceneRenderer(device)
     private val player = LevelPlayer(LevelParser.parse(json))
-    private var lastTime = 0.0
+    private val hitEvents = player.hitEventsForSynthesis()
+    private val syncTiming = LevelLoadCoordinator.computeSyncTiming(player.level, player.chart)
+    private var lastTick = 0.0
+    private var renderDelta = 0.0
     private var track: SongTrack? = null
     private val samples = mutableMapOf<String, String>()
     private var clockStart: Long? = null
     private var audioStart = 0L
+    private var hitEpoch = Double.NaN
+    private var nextHit = 0
+    private var hitsEnabled = false
     private var scrubbing = false
+    override val playing: Boolean get() = !scrubbing && player.state == PlayState.PLAYING
 
     init {
         controls.togglePause = {
@@ -261,11 +275,10 @@ private class Session(private val host: IosHost, json: String, private val contr
         if (folder != null) {
             track = withContext(Dispatchers.Default) {
                 val data = folder.readSong(settings.songFilename.trim(), settings.song.trim()) ?: return@withContext null
-                val delay = LevelLoadCoordinator.computeSyncTiming(level, player.chart).first
-                host.makeTrack(data, settings.pitch / 100.0, settings.volume / 100.0, delay)
+                host.makeTrack(data, settings.pitch / 100.0, settings.volume / 100.0, syncTiming.first)
             }
         }
-        for (type in player.hitEventsForSynthesis().map { it.type }.distinct()) {
+        for (type in LevelLoadCoordinator.collectNeededHitsoundTypes(hitEvents)) {
             val key = if (type.startsWith("snd")) type else HitsoundType.fromString(type).key
             samples[type] = key
             if (key.isBlank() || '/' in key) continue
@@ -279,8 +292,13 @@ private class Session(private val host: IosHost, json: String, private val contr
 
     private fun resetClock() {
         track?.halt()
+        host.stopHits()
+        host.stopHitClock()
         clockStart = null
-        lastTime = 0.0
+        lastTick = 0.0
+        renderDelta = 0.0
+        hitsEnabled = false
+        host.redraw()
     }
 
     override fun suspendPlayback() {
@@ -290,33 +308,71 @@ private class Session(private val host: IosHost, json: String, private val contr
 
     private fun advance(dt: Double, timestamp: Double) {
         val now = (timestamp * 1_000_000_000).toLong()
-        val start = clockStart ?: (now - (player.elapsed * 1_000_000_000).toLong()).also {
-            audioStart = now
-            track?.play(player.elapsed)
+        val start = clockStart ?: run {
+            val elapsed = player.elapsed
+            val hitsClock = host.startHitClock()
+            val lead = if (track != null || hitsClock >= 0.0) 0.08 else 0.0
+            val anchor = track?.play(elapsed, lead) ?: (hitsClock + lead)
+            hitEpoch = if (anchor >= 0.0) anchor - elapsed else Double.NaN
+            audioStart = now + (lead * 1_000_000_000).toLong()
+            (audioStart - (elapsed * 1_000_000_000).toLong()).also { clockStart = it }
         }
-        val hardware = track?.clock()?.takeIf { it >= 0.0 }
+        scheduleHits()
+        if (now < audioStart) return
+        val deviceTime = host.hitDeviceTime()
+        val hardware = (deviceTime - hitEpoch).takeIf { deviceTime >= 0.0 && it >= 0.0 }
+            ?: track?.clock()?.takeIf { it >= 0.0 }
         val synced = resolvePlaybackElapsed(now, start, audioStart, player.elapsed, hardware, hardware != null)
         clockStart = synced.updatedStartNanos
         player.update(dt, synced.elapsed)
         if (player.state != PlayState.PLAYING) resetClock()
     }
 
+    private fun scheduleHits() {
+        val enabled = controls.appSettings.hitsoundEnabled
+        if (!enabled) {
+            if (hitsEnabled) host.stopHits()
+            hitsEnabled = false
+            return
+        }
+        val now = host.hitDeviceTime()
+        if (now < 0.0 || !hitEpoch.isFinite()) return
+        val hitOrigin = syncTiming.second
+        if (!hitsEnabled) {
+            val from = maxOf(player.elapsed, now - hitEpoch)
+            val index = hitEvents.binarySearch { (it.time + hitOrigin).compareTo(from) }
+            nextHit = if (index < 0) -index - 1 else index
+            while (nextHit > 0 && hitEvents[nextHit - 1].time + hitOrigin == from) nextHit--
+            hitsEnabled = true
+        }
+        // Queue on the same output clock as the song, ahead of the Metal frame.
+        val horizon = now + 0.5
+        while (nextHit < hitEvents.size) {
+            val hit = hitEvents[nextHit]
+            val at = hitEpoch + (hitOrigin + hit.time)
+            if (at > horizon) break
+            nextHit++
+            if (at < now) continue
+            val key = samples[hit.type] ?: continue
+            if (key.isNotEmpty() && hit.volume > 0.0) host.scheduleHit(key, hit.volume, at)
+        }
+    }
+
     override fun tap() {
         if (player.manualMode) player.press() else controls.togglePause()
     }
 
-    override fun frame(width: Int, height: Int, timestamp: Double) {
+    override fun tick(timestamp: Double) {
+        val dt = if (lastTick == 0.0) 0.0 else (timestamp - lastTick).coerceIn(0.0, 0.1)
+        lastTick = timestamp
+        renderDelta = (renderDelta + dt).coerceAtMost(0.1)
+        if (playing) advance(dt, timestamp)
+    }
+
+    override fun frame(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
-        val dt = if (lastTime == 0.0) 0.0 else (timestamp - lastTime).coerceIn(0.0, 0.1)
-        lastTime = timestamp
-        if (!scrubbing && player.state == PlayState.PLAYING) advance(dt, timestamp)
-        val snapshot = player.snapshot(dt, viewportAspect = width.toDouble() / height)
-        if (controls.appSettings.hitsoundEnabled && !scrubbing) {
-            for (hit in snapshot.hits) {
-                val key = samples[hit.type] ?: continue
-                if (key.isNotEmpty() && hit.volume > 0.0) host.playHit(key, hit.volume)
-            }
-        }
+        val snapshot = player.snapshot(renderDelta, viewportAspect = width.toDouble() / height)
+        renderDelta = 0.0
         renderer.beginFrame(width, height, snapshot.background)
         renderer.render(snapshot)
         renderer.endFrame()

@@ -24,18 +24,16 @@ private final class LevelSong: NSObject, SongTrack {
         audio.prepareToPlay()
     }
 
-    func play(elapsed: Double) {
+    func play(elapsed: Double, lead: Double) -> Double {
         audio.stop()
         let position = max(0, elapsed - delay) * Double(audio.rate)
-        guard position < audio.duration else { return }
+        guard position < audio.duration else { return audio.deviceCurrentTime + lead }
         audio.currentTime = position
         audio.prepareToPlay()
-        scheduledTime = audio.deviceCurrentTime + max(0, delay - elapsed)
-        if elapsed < delay {
-            audio.play(atTime: scheduledTime)
-        } else {
-            audio.play()
-        }
+        let anchor = audio.deviceCurrentTime + lead
+        scheduledTime = anchor + max(0, delay - elapsed)
+        audio.play(atTime: scheduledTime)
+        return anchor
     }
 
     func halt() { audio.stop() }
@@ -44,6 +42,13 @@ private final class LevelSong: NSObject, SongTrack {
         guard audio.isPlaying, audio.deviceCurrentTime >= scheduledTime else { return -1 }
         return delay + audio.currentTime / Double(audio.rate)
     }
+}
+
+private final class HitVoice {
+    let audio: AVAudioPlayer
+    var busyUntil = 0.0
+
+    init(_ audio: AVAudioPlayer) { self.audio = audio }
 }
 
 private final class PickedFolder: NSObject, ChartFolder {
@@ -200,7 +205,33 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     private lazy var white = texture(width: 1, height: 1, pixels: Data(repeating: 255, count: 4),
                                      format: "RGBA8", linear: true, clamp: true) as! ImageBinding
     private var loop: FrameLoop?
-    private var hits = [String: [AVAudioPlayer]]()
+    private var hits = [String: [HitVoice]]()
+    private lazy var hitClock: AVAudioPlayer? = {
+        // A short silent WAV keeps the shared device clock moving through countdowns and gaps.
+        let sampleRate: UInt32 = 44_100
+        let pcmSize = sampleRate / 10 * 2
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ number: T) {
+            var value = number.littleEndian
+            withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+        }
+        data.append(contentsOf: "RIFF".utf8)
+        append(36 + pcmSize)
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1)) // PCM
+        append(UInt16(1)) // Mono
+        append(sampleRate)
+        append(sampleRate * 2)
+        append(UInt16(2))
+        append(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        append(pcmSize)
+        data.append(Data(repeating: 0, count: Int(pcmSize)))
+        let player = try? AVAudioPlayer(data: data)
+        player?.numberOfLoops = -1
+        return player
+    }()
 
     private nonisolated func activatePlayback() throws {
         let session = AVAudioSession.sharedInstance()
@@ -216,31 +247,58 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
             try activatePlayback()
             let sample = try AVAudioPlayer(data: bytes)
             sample.prepareToPlay()
-            hits[key] = [sample]
+            hits[key] = [HitVoice(sample)]
         } catch {
             NSLog("ADOKTL hit %@: %@", key, error.localizedDescription)
         }
     }
 
-    func playHit(key: String, gain: Double) {
-        guard var pool = hits[key], let first = pool.first else { return }
-        let voice: AVAudioPlayer
-        if let idle = pool.first(where: { !$0.isPlaying }) {
+    func startHitClock() -> Double {
+        guard !hits.isEmpty, let clock = hitClock, clock.play() else { return -1 }
+        return clock.deviceCurrentTime
+    }
+
+    func hitDeviceTime() -> Double {
+        guard !hits.isEmpty else { return -1 }
+        return hitClock?.deviceCurrentTime ?? -1
+    }
+
+    func scheduleHit(key: String, gain: Double, deviceTime: Double) {
+        guard let pool = hits[key], let first = pool.first else { return }
+        let now = first.audio.deviceCurrentTime
+        guard deviceTime >= now else { return }
+        let voice: HitVoice
+        // Scheduled players may not report isPlaying yet. Reuse only completed voices.
+        if let idle = pool.first(where: { $0.busyUntil <= now }) {
             voice = idle
-        } else if pool.count < 6, let extra = try? AVAudioPlayer(data: first.data ?? Data()) {
-            pool.append(extra)
-            hits[key] = pool
-            voice = extra
+        } else if pool.count < 32, let data = first.audio.data, let extra = try? AVAudioPlayer(data: data) {
+            voice = HitVoice(extra)
+            hits[key, default: []].append(voice)
         } else {
-            voice = first
+            return
         }
-        voice.currentTime = 0
-        voice.volume = Float(min(1, max(0, gain)))
-        voice.play()
+        voice.audio.currentTime = 0
+        voice.audio.volume = Float(min(1, max(0, gain)))
+        voice.audio.prepareToPlay()
+        if voice.audio.play(atTime: deviceTime) { voice.busyUntil = deviceTime + voice.audio.duration }
+    }
+
+    func stopHits() {
+        for voices in hits.values {
+            for voice in voices {
+                voice.audio.stop()
+                voice.busyUntil = 0
+            }
+        }
+    }
+
+    func stopHitClock() {
+        if !hits.isEmpty { hitClock?.stop() }
     }
 
     func clearHits() {
-        for voices in hits.values { for voice in voices { voice.stop() } }
+        stopHits()
+        stopHitClock()
         hits.removeAll()
     }
     private var receiver: LevelReceiver?
@@ -280,7 +338,14 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
 
     func animate(loop: FrameLoop?) {
         self.loop = loop
-        view.isPaused = loop == nil
+        redraw()
+    }
+
+    func redraw() {
+        let continuous = loop?.playing == true
+        view.enableSetNeedsDisplay = !continuous
+        view.isPaused = !continuous
+        if !continuous && loop != nil { view.setNeedsDisplay() }
     }
 
     @objc private func tapped() {
@@ -381,13 +446,16 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         view.isPaused = true
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if view.isPaused && loop != nil { view.setNeedsDisplay() }
+    }
 
     func draw(in view: MTKView) {
-        guard let loop = loop, let frame = view.currentDrawable else { return }
+        guard let loop = loop else { return }
+        loop.tick(timestamp: CACurrentMediaTime())
+        guard let frame = view.currentDrawable else { return }
         drawable = frame
-        loop.frame(width: Int32(frame.texture.width), height: Int32(frame.texture.height),
-                   timestamp: CACurrentMediaTime())
+        loop.frame(width: Int32(frame.texture.width), height: Int32(frame.texture.height))
         drawable = nil
     }
 
