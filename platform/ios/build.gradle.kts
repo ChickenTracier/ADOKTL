@@ -6,7 +6,7 @@ plugins {
 
 kotlin {
     jvm()
-    listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
+    listOf(iosArm64(), iosSimulatorArm64(), iosX64()).forEach { target ->
         target.binaries.framework {
             baseName = "AdoktlKit"
             isStatic = true
@@ -26,6 +26,7 @@ kotlin {
                 implementation(project(":core"))
                 implementation(project(":render"))
                 implementation(project(":ui"))
+                implementation(libs.compose.material3)
                 implementation(libs.compose.ui)
                 implementation(libs.compose.foundation)
             }
@@ -37,7 +38,7 @@ val syncIosResources by tasks.registering {
     val assets = rootProject.file("shared-assets")
     val strings = rootProject.file("shared-i18n/full")
     val destination = layout.buildDirectory.dir("bundle/adoktl")
-    val tag = rootProject.version.toString()
+    val tag = project(":core").version.toString()
     inputs.dir(assets)
     inputs.dir(strings)
     inputs.property("version", tag)
@@ -62,4 +63,11 @@ val compileMetalShaders by tasks.registering(JavaExec::class) {
         args("--sources-only")
         outputs.upToDateWhen { false }
     }
+}
+
+val generateXcodeProject by tasks.registering(Copy::class) {
+    group = "build"
+    description = "Prepare the ADOKTL iOS application project for Xcode."
+    from("xcode")
+    into(layout.buildDirectory.dir("xcode/ADOKTL.xcodeproj"))
 }

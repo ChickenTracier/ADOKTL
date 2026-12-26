@@ -1,12 +1,13 @@
 import AdoktlKit
 import MetalKit
+import UniformTypeIdentifiers
 
 private struct ImageBinding {
     let texture: MTLTexture
     let sampler: MTLSamplerState
 }
 
-final class MetalRenderer: NSObject, MetalDriver, MTKViewDelegate {
+final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerDelegate {
     let view: MTKView
     private let gpu: MTLDevice
     private let queue: MTLCommandQueue
@@ -17,7 +18,43 @@ final class MetalRenderer: NSObject, MetalDriver, MTKViewDelegate {
     private var samplers = [Int: MTLSamplerState]()
     private lazy var white = texture(width: 1, height: 1, pixels: Data(repeating: 255, count: 4),
                                      format: "RGBA8", linear: true, clamp: true) as! ImageBinding
-    var loop: FrameLoop?
+    private var loop: FrameLoop?
+    private var receiver: LevelReceiver?
+    weak var presenter: UIViewController?
+
+    func surface() -> UIView { view }
+
+    func animate(loop: FrameLoop?) {
+        self.loop = loop
+        view.isPaused = loop == nil
+    }
+
+    @objc private func tapped() {
+        loop?.tap()
+    }
+
+    func pickLevel(receiver: LevelReceiver) {
+        guard let presenter = presenter, presenter.presentedViewController == nil else { return }
+        self.receiver = receiver
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+        picker.delegate = self
+        presenter.present(picker, animated: true)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        receiver = nil
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        defer { receiver = nil }
+        guard let url = urls.first else { return }
+        do {
+            let json = try String(contentsOf: url, encoding: .utf8)
+            receiver?.load(json: json, title: url.deletingPathExtension().lastPathComponent)
+        } catch {
+            NSLog("ADOKTL: %@", error.localizedDescription)
+        }
+    }
 
     override init() {
         let device = MTLCreateSystemDefaultDevice()!
@@ -28,6 +65,7 @@ final class MetalRenderer: NSObject, MetalDriver, MTKViewDelegate {
         view.framebufferOnly = false
         view.colorPixelFormat = .bgra8Unorm
         view.delegate = self
+        view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         view.isPaused = true
     }
 

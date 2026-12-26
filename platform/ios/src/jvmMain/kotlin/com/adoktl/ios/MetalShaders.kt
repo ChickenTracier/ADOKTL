@@ -20,7 +20,7 @@ fun main(args: Array<String>) {
         input.writeText(metalSource)
         if ("--sources-only" in args) return
         runTool("glslangValidator", "-V", name, "-o", "$name.spv")
-        runTool("spirv-cross", "$name.spv", "--msl", "--msl-decoration-binding",
+        runTool("spirv-cross", "$name.spv", "--msl", "--msl-ios", "--msl-decoration-binding",
             "--output", "$name.metal")
     }
 

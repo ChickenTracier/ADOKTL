@@ -143,10 +143,12 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
 
     override fun setCamera(viewProjection: FloatArray) {
         viewProjection.copyInto(camera)
+        if (::pipeline.isInitialized) pipeline.put("uViewProj", camera)
     }
 
     override fun bindPipeline(pipeline: GfxPipeline) {
         this.pipeline = pipeline as Pipeline
+        this.pipeline.put("uViewProj", camera)
         textures.clear()
     }
 
@@ -167,7 +169,6 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
 
     override fun drawIndexed(indexCount: Int, instanceCount: Int) {
         if (indexCount <= 0 || instanceCount <= 0) return
-        pipeline.put("uViewProj", camera)
         for ((unit, texture) in textures) driver.bindTexture(texture.handle, unit + 1)
         val instances = if (pipeline.desc.instanceLayout != null) instance?.handle else null
         driver.draw(pipeline.handle, checkNotNull(vertex.handle), checkNotNull(index.handle),
