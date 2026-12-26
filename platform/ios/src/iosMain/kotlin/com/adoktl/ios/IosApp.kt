@@ -20,7 +20,9 @@ import com.adoktl.play.resolvePlaybackElapsed
 import com.adoktl.play.PlayState
 import com.adoktl.render.gfx.*
 import com.adoktl.render.scene.SceneRenderer
+import com.adoktl.resources.IosPackIO
 import com.adoktl.resources.ResourcePackManager
+import com.adoktl.resources.StreamingTarExtractor
 import com.adoktl.ui.ADOKTLApp
 import com.adoktl.ui.FilePickResult
 import com.adoktl.ui.GameControls
@@ -53,6 +55,53 @@ interface IosHost : MetalDriver {
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
     fun pickLevel(receiver: LevelReceiver)
+    fun pickResource(receiver: ResourceReceiver)
+    fun openPack(source: String, progress: PackProgress): PackInput?
+}
+
+class ResourceReceiver internal constructor(private val selected: (String) -> Unit) {
+    fun submit(path: String) = selected(path)
+}
+
+class PackProgress internal constructor(private val report: (Long, Long) -> Boolean) {
+    fun update(received: Long, total: Long): Boolean = report(received, total)
+}
+
+interface PackInput {
+    fun chunk(length: Int): NSData?
+    fun closeStream()
+}
+
+private fun configureResources(host: IosHost) {
+    IosPackIO.stream = stream@{ source, progress, extract ->
+        val input = host.openPack(source, PackProgress(progress)) ?: return@stream false
+        val reader = object : StreamingTarExtractor.ByteReader {
+            override fun readExact(dst: ByteArray, offset: Int, length: Int): Boolean {
+                var copied = 0
+                while (copied < length) {
+                    val data = input.chunk(length - copied) ?: error("Invalid XZ stream")
+                    val count = data.length.toInt()
+                    if (count == 0) {
+                        require(copied == 0) { "Truncated TAR entry" }
+                        return false
+                    }
+                    require(count in 1..(length - copied))
+                    dst.usePinned { memcpy(it.addressOf(offset + copied), data.bytes, data.length) }
+                    copied += count
+                }
+                return true
+            }
+        }
+        try {
+            extract(reader)
+            // Drain the decoder so a truncated XZ footer cannot publish a partial pack.
+            val block = ByteArray(512)
+            while (reader.readExact(block, 0, block.size)) require(block.all { it == 0.toByte() })
+            true
+        } finally {
+            input.closeStream()
+        }
+    }
 }
 
 interface ChartFolder {
@@ -87,8 +136,10 @@ class LevelReceiver internal constructor(
 }
 
 fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
+    remember(host) { configureResources(host) }
     val folders = remember { mutableMapOf<String, ChartFolder>() }
     ADOKTLApp(
+        onPickResourceFile = { selected -> host.pickResource(ResourceReceiver(selected)) },
         filePickerButton = { selected ->
             val strings = LocalStrings.current
             val error = remember { mutableStateOf<String?>(null) }

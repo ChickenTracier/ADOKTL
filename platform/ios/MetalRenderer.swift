@@ -125,6 +125,7 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
                                      format: "RGBA8", linear: true, clamp: true) as! ImageBinding
     private var loop: FrameLoop?
     private var receiver: LevelReceiver?
+    private var resourceReceiver: ResourceReceiver?
     weak var presenter: UIViewController?
 
     func makeTrack(bytes: Data, speed: Double, gain: Double, delay: Double) -> SongTrack? {
@@ -151,6 +152,15 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         loop?.tap()
     }
 
+    func pickResource(receiver: ResourceReceiver) {
+        guard let presenter = presenter, presenter.presentedViewController == nil else { return }
+        resourceReceiver = receiver
+        let type = UTType(filenameExtension: "xz") ?? .data
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: true)
+        picker.delegate = self
+        presenter.present(picker, animated: true)
+    }
+
     func pickLevel(receiver: LevelReceiver) {
         guard let presenter = presenter, presenter.presentedViewController == nil else { return }
         self.receiver = receiver
@@ -161,9 +171,15 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         receiver = nil
+        resourceReceiver = nil
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if let resource = resourceReceiver {
+            resourceReceiver = nil
+            if let file = urls.first { resource.submit(path: file.path) }
+            return
+        }
         guard let selection = receiver else { return }
         receiver = nil
         guard let folder = urls.first else { return }
