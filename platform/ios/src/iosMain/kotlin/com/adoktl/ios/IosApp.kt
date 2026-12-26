@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toComposeImageBitmap
@@ -20,8 +22,15 @@ import com.adoktl.resources.ResourcePackManager
 import com.adoktl.ui.ADOKTLApp
 import com.adoktl.ui.FilePickResult
 import com.adoktl.ui.GameControls
+import com.adoktl.ui.LevelEntry
 import com.adoktl.ui.i18n.LocalStrings
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
+import platform.Foundation.NSData
+import platform.posix.memcpy
 import platform.UIKit.UIView
 import platform.UIKit.UIViewController
 
@@ -36,24 +45,60 @@ interface IosHost : MetalDriver {
     fun pickLevel(receiver: LevelReceiver)
 }
 
-class LevelReceiver internal constructor(private val selected: (FilePickResult) -> Unit) {
-    fun load(json: String, title: String) {
+interface ChartFolder {
+    fun readAsset(relativePath: String): NSData?
+}
+
+class LevelReceiver internal constructor(
+    private val selected: (FilePickResult) -> Unit,
+    private val folders: MutableMap<String, ChartFolder>,
+    private val report: (String) -> Unit,
+    private val failed: String,
+    private val empty: String
+) {
+    private val entries = mutableListOf<LevelEntry>()
+    private val directories = mutableMapOf<String, ChartFolder>()
+
+    // The picker calls add on its serial worker. Only finish publishes to Compose.
+    fun add(json: String, title: String, directory: String, path: String, folder: ChartFolder) {
         if (runCatching { LevelParser.parse(json) }.isFailure) return
-        selected(FilePickResult(json, title))
+        directories[directory] = folder
+        entries += LevelEntry(json, title, baseUri = directory, filePath = path)
+    }
+
+    fun finish(found: Boolean) {
+        if (entries.isEmpty()) {
+            report(if (found) failed else empty)
+            return
+        }
+        folders.putAll(directories)
+        selected(FilePickResult("", "", levels = entries.sortedBy { it.title.lowercase() }))
     }
 }
 
 fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
+    val folders = remember { mutableMapOf<String, ChartFolder>() }
     ADOKTLApp(
-        onPickLevel = { host.pickLevel(LevelReceiver(it)) },
         filePickerButton = { selected ->
-            Button(onClick = { host.pickLevel(LevelReceiver(selected)) }) { Text(LocalStrings.current.chooseAnotherFile) }
+            val strings = LocalStrings.current
+            val error = remember { mutableStateOf<String?>(null) }
+            Button(onClick = {
+                error.value = null
+                host.pickLevel(LevelReceiver(selected, folders, { error.value = it },
+                    strings.loadFailed, strings.levelsFoundCount(0)))
+            }) {
+                Text(strings.browseFolder)
+            }
+            error.value?.let { Text(it) }
         },
-        gameViewFactory = { json, _, _, _, controls ->
-            val session = remember(json, controls) { Session(host, json, controls) }
+        gameViewFactory = { json, directory, _, _, controls ->
+            val session = remember(json, directory, controls) { Session(host, json, controls) }
             UIKitView(factory = { host.surface() }, modifier = Modifier.fillMaxSize())
-            DisposableEffect(session) {
+            LaunchedEffect(session) {
+                session.prepare(directory?.let { folders[it] })
                 host.animate(session)
+            }
+            DisposableEffect(session) {
                 onDispose {
                     host.animate(null)
                     session.close()
@@ -70,8 +115,6 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
     private var lastTime = 0.0
 
     init {
-        renderer.setAssets(loadAssets(device))
-        player.start()
         controls.togglePause = {
             when (player.state) {
                 PlayState.PLAYING -> player.pause()
@@ -89,6 +132,11 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
             }
         }
         controls.setManual = { player.manualMode = it }
+    }
+
+    suspend fun prepare(folder: ChartFolder?) {
+        renderer.setAssets(loadAssets(device, folder, player.requiredImages))
+        player.start()
     }
 
     override fun tap() {
@@ -116,9 +164,12 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
     }
 }
 
-private fun loadAssets(device: GfxDevice): SceneAssets {
-    fun png(path: String, repeat: Boolean = false): GfxTexture? {
-        val bytes = ResourcePackManager.openAssetBytes("assets/$path") ?: return null
+private suspend fun loadAssets(
+    device: GfxDevice,
+    folder: ChartFolder?,
+    images: List<String>
+): SceneAssets {
+    fun decode(bytes: ByteArray, repeat: Boolean): GfxTexture {
         val image = Image.makeFromEncoded(bytes).toComposeImageBitmap()
         val pixels = IntArray(image.width * image.height)
         image.readPixels(pixels)
@@ -132,6 +183,11 @@ private fun loadAssets(device: GfxDevice): SceneAssets {
         return device.createTexture(GfxTextureDesc(image.width, image.height, clampToEdge = !repeat), rgba)
     }
 
+    fun png(path: String, repeat: Boolean = false): GfxTexture? {
+        val bytes = ResourcePackManager.openAssetBytes("assets/$path") ?: return null
+        return decode(bytes, repeat)
+    }
+
     val planets = buildMap<Int, GfxTexture> {
         png("planets/planet_red.png")?.let { put(0, it) }
         png("planets/planet_blue.png")?.let { put(1, it) }
@@ -143,6 +199,15 @@ private fun loadAssets(device: GfxDevice): SceneAssets {
         floorGlowTexture = png("tile/floor-top-glow.png"),
         iconAtlas = png("tile/tile_icons.png"),
         iconOutlineAtlas = png("tile/tile_icon_outlines.png"),
+        decorationTextures = images.map { path ->
+            val bytes = withContext(Dispatchers.Default) {
+                val data = folder?.readAsset(path) ?: return@withContext null
+                val bytes = ByteArray(data.length.toInt())
+                if (bytes.isNotEmpty()) bytes.usePinned { memcpy(it.addressOf(0), data.bytes, data.length) }
+                bytes
+            }
+            bytes?.let { runCatching { decode(it, false) }.getOrNull() }
+        },
         planetTextures = planets
     )
 }

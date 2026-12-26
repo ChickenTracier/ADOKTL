@@ -8,6 +8,77 @@ private struct ImageBinding {
     let sampler: MTLSamplerState
 }
 
+private final class PickedFolder: NSObject, ChartFolder {
+    private let root: URL
+    private let directory: URL
+
+    init(root: URL, directory: URL) {
+        self.root = root
+        self.directory = directory
+    }
+
+    // Keep the original provider URL, and acquire access only for the current read.
+    func readAsset(relativePath: String) -> Data? {
+        guard root.startAccessingSecurityScopedResource() else { return nil }
+        defer { root.stopAccessingSecurityScopedResource() }
+        let path = relativePath.replacingOccurrences(of: "\\", with: "/")
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0"),
+              !path.contains(":"), !path.split(separator: "/").contains("..") else { return nil }
+        let file = directory.appendingPathComponent(path)
+        let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        func contained(_ url: URL) -> Bool {
+            let parts = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            return parts.count > base.count && parts.starts(with: base)
+        }
+        guard contained(file) else { return nil }
+        var data: Data?
+        var error: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: file, options: .withoutChanges, error: &error) { url in
+            guard contained(url),
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, let size = values.fileSize, size > 0, size <= 128 * 1024 * 1024
+            else { return }
+            data = try? Data(contentsOf: url)
+        }
+        return error == nil ? data : nil
+    }
+
+    static func scan(_ root: URL, receiver: LevelReceiver) {
+        guard root.startAccessingSecurityScopedResource() else {
+            DispatchQueue.main.async { receiver.finish(found: true) }
+            return
+        }
+        defer { root.stopAccessingSecurityScopedResource() }
+        var error: NSError?
+        var found = false
+        NSFileCoordinator().coordinate(readingItemAt: root, options: .withoutChanges, error: &error) { folder in
+            let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+            guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { _, _ in found = true; return true }) else {
+                found = true
+                return
+            }
+            for case let file as URL in files {
+                guard file.pathExtension.lowercased() == "adofai" else { continue }
+                found = true
+                autoreleasepool {
+                    guard let meta = try? file.resourceValues(forKeys: keys),
+                          meta.isRegularFile == true, meta.isSymbolicLink != true,
+                          let size = meta.fileSize, size > 0, size <= 32 * 1024 * 1024,
+                          let text = try? String(contentsOf: file, encoding: .utf8) else { return }
+                    let parent = file.deletingLastPathComponent()
+                    let title = file.pathComponents.dropFirst(folder.pathComponents.count).joined(separator: "/")
+                    receiver.add(json: text, title: title, directory: parent.absoluteString, path: file.absoluteString,
+                                 folder: PickedFolder(root: root, directory: parent))
+                }
+            }
+        }
+        let hasCandidates = found || error != nil
+        DispatchQueue.main.async { receiver.finish(found: hasCandidates) }
+    }
+}
+
 final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerDelegate {
     let view: MTKView
     private let gpu: MTLDevice
@@ -37,7 +108,7 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     func pickLevel(receiver: LevelReceiver) {
         guard let presenter = presenter, presenter.presentedViewController == nil else { return }
         self.receiver = receiver
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.delegate = self
         presenter.present(picker, animated: true)
     }
@@ -47,13 +118,11 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        defer { receiver = nil }
-        guard let url = urls.first else { return }
-        do {
-            let json = try String(contentsOf: url, encoding: .utf8)
-            receiver?.load(json: json, title: url.deletingPathExtension().lastPathComponent)
-        } catch {
-            NSLog("ADOKTL: %@", error.localizedDescription)
+        guard let selection = receiver else { return }
+        receiver = nil
+        guard let folder = urls.first else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            PickedFolder.scan(folder, receiver: selection)
         }
     }
 
