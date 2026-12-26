@@ -9,26 +9,28 @@ import platform.Foundation.create
 
 // Only the host touches Metal objects. The renderer retains each handle for its Kotlin lifetime.
 interface MetalDriver {
-    fun upload(bytes: NSData): Any
-    fun texture(width: Int, height: Int, pixels: NSData?, format: String, linear: Boolean, clamp: Boolean): Any
+    fun upload(bytes: NSData, dynamic: Boolean): Any
+    fun texture(width: Int, height: Int, pixels: NSData?, format: String, linear: Boolean, clamp: Boolean, mipmapped: Boolean): Any
     fun pipeline(vertex: String, fragment: String, blend: String, layout: NSData): Any
     fun begin()
-    fun pass(target: Any?, clear: Boolean, red: Float, green: Float, blue: Float, alpha: Float)
+    fun pass(target: Any?, x: Int, y: Int, width: Int, height: Int,
+             clear: Boolean, red: Float, green: Float, blue: Float, alpha: Float)
     fun blitImage(source: Any?, destination: Any?)
     fun bindTexture(image: Any, slot: Int)
-    fun draw(state: Any, vertices: Any, indices: Any, instances: Any?, params: NSData, count: Int, copies: Int)
+    fun draw(state: Any, vertices: Any, indices: Any, instances: Any?, params: NSData, count: Int, copies: Int, cull: String)
     fun finish()
 }
 
-private fun FloatArray.bytes(count: Int = size) = usePinned {
-    NSData.create(bytes = it.addressOf(0), length = (count * 4).toULong())
+// The host copies or encodes the bytes before returning from the pinned scope.
+private fun borrowedBytes(pointer: COpaquePointer, count: Int): NSData {
+    return NSData.create(bytesNoCopy = pointer, length = (count * 4).toULong(), freeWhenDone = false)
 }
 
-private fun IntArray.bytes(count: Int = size) = usePinned {
-    NSData.create(bytes = it.addressOf(0), length = (count * 4).toULong())
+private class Buffer(desc: GfxBufferDesc) : GfxBuffer {
+    override val sizeBytes = desc.sizeBytes
+    val dynamic = desc.usage == GfxBufferUsage.DYNAMIC
+    var handle: Any? = null
 }
-
-private class Buffer(override val sizeBytes: Int, var handle: Any? = null) : GfxBuffer
 
 private class Texture(val info: GfxTextureDesc, val handle: Any) : GfxTexture {
     override val width = info.width
@@ -65,9 +67,10 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
     private var camera = FloatArray(16)
     private val textures = mutableMapOf<Int, Texture>()
     private var active: Target? = null
+    private var activeViewport = GfxViewport(0, 0, 1, 1)
 
     override fun createBuffer(desc: GfxBufferDesc, floatData: FloatArray?, intData: IntArray?): GfxBuffer {
-        val buffer = Buffer(desc.sizeBytes)
+        val buffer = Buffer(desc)
         if (floatData != null) updateBuffer(buffer, floatData, floatData.size)
         if (intData != null) updateIndexBuffer(buffer, intData, intData.size)
         return buffer
@@ -75,11 +78,17 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
 
     // A buffer can be streamed several times per frame. Keep earlier draws' allocations immutable.
     override fun updateBuffer(buffer: GfxBuffer, floatData: FloatArray, count: Int) {
-        (buffer as Buffer).handle = if (count > 0) driver.upload(floatData.bytes(count)) else null
+        val target = buffer as Buffer
+        target.handle = if (count > 0) floatData.usePinned {
+            driver.upload(borrowedBytes(it.addressOf(0), count), target.dynamic)
+        } else null
     }
 
     override fun updateIndexBuffer(buffer: GfxBuffer, intData: IntArray, count: Int) {
-        (buffer as Buffer).handle = if (count > 0) driver.upload(intData.bytes(count)) else null
+        val target = buffer as Buffer
+        target.handle = if (count > 0) intData.usePinned {
+            driver.upload(borrowedBytes(it.addressOf(0), count), target.dynamic)
+        } else null
     }
 
     override fun createTexture(desc: GfxTextureDesc, rgbaPixels: ByteArray): GfxTexture {
@@ -87,7 +96,7 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
             NSData.create(bytes = it.addressOf(0), length = rgbaPixels.size.toULong())
         }
         return Texture(desc, driver.texture(desc.width, desc.height, pixels, desc.format.name,
-            desc.linearFilter, desc.clampToEdge))
+            desc.linearFilter, desc.clampToEdge, desc.generateMipmaps))
     }
 
     override fun createPipeline(desc: GfxPipelineDesc) = makePipeline(desc, desc.key.name)
@@ -108,13 +117,16 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
         }
         append(desc.vertexLayout, 1)
         desc.instanceLayout?.let { append(it, 2) }
-        return Pipeline(desc, driver.pipeline(desc.key.name, fragment, desc.blend.name, fields.toIntArray().bytes()))
+        val layout = fields.toIntArray().usePinned {
+            NSData.create(bytes = it.addressOf(0), length = (fields.size * 4).toULong())
+        }
+        return Pipeline(desc, driver.pipeline(desc.key.name, fragment, desc.blend.name, layout))
     }
 
     // SceneRenderer submits in painter order with depth testing disabled.
     override fun createRenderTarget(width: Int, height: Int, withDepth: Boolean, linearFilter: Boolean): GfxRenderTarget {
         val desc = GfxTextureDesc(width, height, linearFilter = linearFilter)
-        return Target(Texture(desc, driver.texture(width, height, null, "target", linearFilter, true)))
+        return Target(Texture(desc, driver.texture(width, height, null, "target", linearFilter, true, false)))
     }
 
     override fun resizeRenderTarget(target: GfxRenderTarget, width: Int, height: Int): GfxRenderTarget {
@@ -124,7 +136,9 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
 
     override fun bindRenderTarget(target: GfxRenderTarget?, viewport: GfxViewport?, clear: GfxClearColor?) {
         active = target as Target?
-        driver.pass(active?.colorTexture?.handle, clear != null,
+        if (viewport != null) activeViewport = viewport
+        val vp = activeViewport
+        driver.pass(active?.colorTexture?.handle, vp.x, vp.y, vp.width, vp.height, clear != null,
             clear?.r ?: 0f, clear?.g ?: 0f, clear?.b ?: 0f, clear?.a ?: 1f)
     }
 
@@ -171,8 +185,11 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
         if (indexCount <= 0 || instanceCount <= 0) return
         for ((unit, texture) in textures) driver.bindTexture(texture.handle, unit + 1)
         val instances = if (pipeline.desc.instanceLayout != null) instance?.handle else null
-        driver.draw(pipeline.handle, checkNotNull(vertex.handle), checkNotNull(index.handle),
-            instances, pipeline.params.bytes(), indexCount, instanceCount)
+        val params = pipeline.params
+        params.usePinned {
+            driver.draw(pipeline.handle, checkNotNull(vertex.handle), checkNotNull(index.handle),
+                instances, borrowedBytes(it.addressOf(0), params.size), indexCount, instanceCount, pipeline.desc.cull.name)
+        }
         stats = GfxStats(stats.drawCalls + 1, stats.triangles + indexCount / 3 * instanceCount,
             stats.instances + instanceCount)
     }

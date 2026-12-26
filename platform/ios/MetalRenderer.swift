@@ -9,6 +9,45 @@ private struct ImageBinding {
     let sampler: MTLSamplerState
 }
 
+private struct BufferSlice {
+    let buffer: MTLBuffer
+    let offset: Int
+}
+
+private final class FrameUploads {
+    private var pages = [MTLBuffer]()
+    private var pageIndex = 0
+    private var offset = 0
+
+    func reset() {
+        pageIndex = 0
+        offset = 0
+    }
+
+    func store(_ bytes: UnsafeRawBufferPointer, on gpu: MTLDevice) -> BufferSlice {
+        while pageIndex < pages.count && offset + bytes.count > pages[pageIndex].length {
+            pageIndex += 1
+            offset = 0
+        }
+        if pageIndex == pages.count {
+            let size = max(256 * 1024, bytes.count)
+            pages.append(gpu.makeBuffer(length: size, options: .storageModeShared)!)
+        }
+        let page = pages[pageIndex]
+        let slice = BufferSlice(buffer: page, offset: offset)
+        page.contents().advanced(by: offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+        offset = (offset + bytes.count + 15) & ~15
+        return slice
+    }
+}
+
+private struct PipelineKey: Hashable {
+    let vertex: String
+    let fragment: String
+    let blend: String
+    let layout: Data
+}
+
 private final class LevelSong: NSObject, SongTrack {
     private let audio: AVAudioPlayer
     private let delay: Double
@@ -199,11 +238,18 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     private let queue: MTLCommandQueue
     private var command: MTLCommandBuffer?
     private var encoder: MTLRenderCommandEncoder?
+    private var encoderTarget: MTLTexture?
     private var drawable: CAMetalDrawable?
     private var functions = [String: MTLFunction]()
+    private var pipelines = [PipelineKey: MTLRenderPipelineState]()
     private var samplers = [Int: MTLSamplerState]()
+    private var boundImages = [Int: ImageBinding]()
+    private let freeFrames = DispatchSemaphore(value: 3)
+    private let frameUploads = [FrameUploads(), FrameUploads(), FrameUploads()]
+    private var frameIndex = 0
+    private var uploads: FrameUploads?
     private lazy var white = texture(width: 1, height: 1, pixels: Data(repeating: 255, count: 4),
-                                     format: "RGBA8", linear: true, clamp: true) as! ImageBinding
+                                     format: "RGBA8", linear: true, clamp: true, mipmapped: false) as! ImageBinding
     private var loop: FrameLoop?
     private var hits = [String: [HitVoice]]()
     private lazy var hitClock: AVAudioPlayer? = {
@@ -336,6 +382,34 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
 
     func surface() -> UIView { view }
 
+    func rasterizeDecoration(text: String) -> Data? {
+        let plain = text.replacingOccurrences(of: "</?(?:color|size|b|i|material|quad)[^>]*>", with: "",
+                                              options: [.regularExpression, .caseInsensitive])
+        guard !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let lines = plain.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n").map { $0 as NSString }
+        func style(size: CGFloat) -> [NSAttributedString.Key: Any] {
+            [.font: UIFont.boldSystemFont(ofSize: size), .foregroundColor: UIColor.white]
+        }
+        let nominal = style(size: 100)
+        let maxWidth = lines.map { $0.size(withAttributes: nominal).width }.max() ?? 0
+        let maxHeight = UIFont.boldSystemFont(ofSize: 100).lineHeight * CGFloat(lines.count)
+        let scale = min(1, 952 / max(1, maxWidth), 532 / max(1, maxHeight))
+        let attributes = style(size: 100 * scale)
+        let lineHeight = UIFont.boldSystemFont(ofSize: 100 * scale).lineHeight
+        let widths = lines.map { $0.size(withAttributes: attributes).width }
+        let size = CGSize(width: min(960, ceil(widths.max() ?? 0) + 8),
+                          height: min(540, ceil(lineHeight * CGFloat(lines.count)) + 8))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { _ in
+            for (index, line) in lines.enumerated() {
+                line.draw(at: CGPoint(x: (size.width - widths[index]) * 0.5, y: 4 + CGFloat(index) * lineHeight),
+                          withAttributes: attributes)
+            }
+        }
+    }
+
     func animate(loop: FrameLoop?) {
         self.loop = loop
         redraw()
@@ -440,6 +514,7 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         view = MTKView(frame: .zero, device: device)
         super.init()
         view.framebufferOnly = false
+        view.isOpaque = true
         view.colorPixelFormat = .bgra8Unorm
         view.delegate = self
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
@@ -453,26 +528,43 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     func draw(in view: MTKView) {
         guard let loop = loop else { return }
         loop.tick(timestamp: CACurrentMediaTime())
-        guard let frame = view.currentDrawable else { return }
+        guard freeFrames.wait(timeout: .now()) == .success else {
+            if view.isPaused { view.setNeedsDisplay() }
+            return
+        }
+        guard let frame = view.currentDrawable else {
+            freeFrames.signal()
+            return
+        }
+        let arena = frameUploads[frameIndex]
+        arena.reset()
+        uploads = arena
         drawable = frame
         loop.frame(width: Int32(frame.texture.width), height: Int32(frame.texture.height))
         drawable = nil
+        uploads = nil
     }
 
-    func upload(bytes: Data) -> Any {
-        bytes.withUnsafeBytes { gpu.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)! }
+    func upload(bytes: Data, dynamic: Bool) -> Any {
+        bytes.withUnsafeBytes { raw in
+            if dynamic, let uploads = uploads { return uploads.store(raw, on: gpu) }
+            let buffer = gpu.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)!
+            return BufferSlice(buffer: buffer, offset: 0)
+        }
     }
 
-    func texture(width: Int32, height: Int32, pixels: Data?, format: String, linear: Bool, clamp: Bool) -> Any {
+    func texture(width: Int32, height: Int32, pixels: Data?, format: String,
+                 linear: Bool, clamp: Bool, mipmapped: Bool) -> Any {
         let pixelFormat: MTLPixelFormat
         switch format {
         case "target": pixelFormat = .bgra8Unorm
-        case "RGBA8_SRGB": pixelFormat = .rgba8Unorm_srgb
+        case "RGBA8_SRGB": pixelFormat = mipmapped ? .rgba8Unorm : .rgba8Unorm_srgb
         case "R8": pixelFormat = .r8Unorm
         default: pixelFormat = .rgba8Unorm
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
-            width: Int(width), height: Int(height), mipmapped: false)
+            width: Int(width), height: Int(height), mipmapped: mipmapped)
+        if pixels == nil { desc.storageMode = .private }
         desc.usage = pixels == nil ? [.shaderRead, .renderTarget] : .shaderRead
         let image = gpu.makeTexture(descriptor: desc)!
         if let pixels = pixels {
@@ -482,12 +574,20 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
                 image.replace(region: MTLRegionMake2D(0, 0, image.width, image.height),
                               mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: row)
             }
+            if image.mipmapLevelCount > 1 {
+                let command = queue.makeCommandBuffer()!
+                let blit = command.makeBlitCommandEncoder()!
+                blit.generateMipmaps(for: image)
+                blit.endEncoding()
+                command.commit()
+            }
         }
-        let key = (linear ? 1 : 0) + (clamp ? 2 : 0)
+        let key = (linear ? 1 : 0) + (clamp ? 2 : 0) + (mipmapped ? 4 : 0)
         if samplers[key] == nil {
             let sampler = MTLSamplerDescriptor()
             sampler.minFilter = linear ? .linear : .nearest
             sampler.magFilter = sampler.minFilter
+            sampler.mipFilter = mipmapped ? (linear ? .linear : .nearest) : .notMipmapped
             sampler.sAddressMode = clamp ? .clampToEdge : .repeat
             sampler.tAddressMode = sampler.sAddressMode
             samplers[key] = gpu.makeSamplerState(descriptor: sampler)
@@ -499,7 +599,10 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         if let cached = functions[name] { return cached }
         do {
             let url = Bundle.main.url(forResource: name, withExtension: "metal", subdirectory: "shaders")!
-            let library = try gpu.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+            let options = MTLCompileOptions()
+            // Filter noise uses fract/hash operations that are sensitive to reassociation.
+            options.fastMathEnabled = !name.hasPrefix("FILTER")
+            let library = try gpu.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
             let function = library.makeFunction(name: "main0")!
             functions[name] = function
             return function
@@ -509,6 +612,8 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     }
 
     func pipeline(vertex: String, fragment: String, blend: String, layout: Data) -> Any {
+        let key = PipelineKey(vertex: vertex, fragment: fragment, blend: blend, layout: layout)
+        if let cached = pipelines[key] { return cached }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = shader(vertex + ".vert")
         desc.fragmentFunction = shader(fragment + ".frag")
@@ -541,16 +646,24 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         case "ADDITIVE":
             color.sourceRGBBlendFactor = .sourceAlpha
             color.destinationRGBBlendFactor = .one
+            color.sourceAlphaBlendFactor = .sourceAlpha
+            color.destinationAlphaBlendFactor = .one
         case "SCREEN":
             color.sourceRGBBlendFactor = .oneMinusDestinationColor
             color.destinationRGBBlendFactor = .one
+            color.sourceAlphaBlendFactor = .oneMinusDestinationAlpha
+            color.destinationAlphaBlendFactor = .one
         case "MULTIPLY":
             color.sourceRGBBlendFactor = .destinationColor
             color.destinationRGBBlendFactor = .zero
+            color.sourceAlphaBlendFactor = .destinationAlpha
+            color.destinationAlphaBlendFactor = .zero
         default: break
         }
         do {
-            return try gpu.makeRenderPipelineState(descriptor: desc)
+            let state = try gpu.makeRenderPipelineState(descriptor: desc)
+            pipelines[key] = state
+            return state
         } catch {
             fatalError("Metal pipeline \(vertex)/\(fragment): \(error)")
         }
@@ -564,21 +677,33 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         (target as? ImageBinding)?.texture ?? drawable!.texture
     }
 
-    func pass(target: Any?, clear: Bool, red: Float, green: Float, blue: Float, alpha: Float) {
+    private func endPass() {
         encoder?.endEncoding()
-        let pass = MTLRenderPassDescriptor()
-        let color = pass.colorAttachments[0]!
-        color.texture = image(target)
-        color.loadAction = clear ? .clear : .load
-        color.storeAction = .store
-        color.clearColor = MTLClearColorMake(Double(red), Double(green), Double(blue), Double(alpha))
-        encoder = command!.makeRenderCommandEncoder(descriptor: pass)!
-        for unit in 1...10 { bindTexture(image: white, slot: Int32(unit)) }
+        encoder = nil
+        encoderTarget = nil
+        boundImages.removeAll(keepingCapacity: true)
+    }
+
+    func pass(target: Any?, x: Int32, y: Int32, width: Int32, height: Int32,
+              clear: Bool, red: Float, green: Float, blue: Float, alpha: Float) {
+        let image = self.image(target)
+        if clear || encoder == nil || encoderTarget !== image {
+            endPass()
+            let pass = MTLRenderPassDescriptor()
+            let color = pass.colorAttachments[0]!
+            color.texture = image
+            color.loadAction = clear ? .clear : .load
+            color.storeAction = .store
+            color.clearColor = MTLClearColorMake(Double(red), Double(green), Double(blue), Double(alpha))
+            encoder = command!.makeRenderCommandEncoder(descriptor: pass)!
+            encoderTarget = image
+        }
+        encoder!.setViewport(MTLViewport(originX: Double(x), originY: Double(image.height - Int(y) - Int(height)),
+                                         width: Double(width), height: Double(height), znear: 0, zfar: 1))
     }
 
     func blitImage(source: Any?, destination: Any?) {
-        encoder?.endEncoding()
-        encoder = nil
+        endPass()
         let src = image(source)
         let dst = image(destination)
         let blit = command!.makeBlitCommandEncoder()!
@@ -590,28 +715,41 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
 
     func bindTexture(image: Any, slot: Int32) {
         let binding = image as! ImageBinding
-        encoder!.setFragmentTexture(binding.texture, index: Int(slot))
-        encoder!.setFragmentSamplerState(binding.sampler, index: Int(slot))
+        let index = Int(slot)
+        let previous = boundImages[index]
+        if previous?.texture !== binding.texture { encoder!.setFragmentTexture(binding.texture, index: index) }
+        if previous?.sampler !== binding.sampler { encoder!.setFragmentSamplerState(binding.sampler, index: index) }
+        boundImages[index] = binding
     }
 
-    func draw(state: Any, vertices: Any, indices: Any, instances: Any?, params: Data, count: Int32, copies: Int32) {
+    func draw(state: Any, vertices: Any, indices: Any, instances: Any?, params: Data,
+              count: Int32, copies: Int32, cull: String) {
         let pass = encoder!
+        for unit in 1...10 where boundImages[unit] == nil { bindTexture(image: white, slot: Int32(unit)) }
         pass.setRenderPipelineState(state as! MTLRenderPipelineState)
-        pass.setVertexBuffer(vertices as? MTLBuffer, offset: 0, index: 1)
-        pass.setVertexBuffer(instances as? MTLBuffer, offset: 0, index: 2)
+        pass.setFrontFacing(.counterClockwise)
+        pass.setCullMode(cull == "BACK" ? .back : cull == "FRONT" ? .front : .none)
+        let vertices = vertices as! BufferSlice
+        let indices = indices as! BufferSlice
+        let instances = instances as? BufferSlice
+        pass.setVertexBuffer(vertices.buffer, offset: vertices.offset, index: 1)
+        pass.setVertexBuffer(instances?.buffer, offset: instances?.offset ?? 0, index: 2)
         params.withUnsafeBytes {
             pass.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
             pass.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
         }
         pass.drawIndexedPrimitives(type: .triangle, indexCount: Int(count), indexType: .uint32,
-                                   indexBuffer: indices as! MTLBuffer, indexBufferOffset: 0, instanceCount: Int(copies))
+                                   indexBuffer: indices.buffer, indexBufferOffset: indices.offset, instanceCount: Int(copies))
     }
 
     func finish() {
-        encoder?.endEncoding()
-        encoder = nil
-        command!.present(drawable!)
-        command!.commit()
-        command = nil
+        endPass()
+        let command = command!
+        command.present(drawable!)
+        // A single Metal command queue completes frames in submission order.
+        command.addCompletedHandler { [freeFrames] _ in freeFrames.signal() }
+        command.commit()
+        frameIndex = (frameIndex + 1) % frameUploads.count
+        self.command = nil
     }
 }

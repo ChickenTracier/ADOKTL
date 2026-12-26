@@ -66,6 +66,7 @@ interface IosHost : MetalDriver {
     fun stopHits()
     fun stopHitClock()
     fun clearHits()
+    fun rasterizeDecoration(text: String): NSData?
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
     fun redraw()
@@ -269,7 +270,8 @@ private class Session(private val host: IosHost, json: String, private val contr
     }
 
     suspend fun prepare(folder: ChartFolder?) {
-        renderer.setAssets(loadAssets(device, folder, player.requiredImages))
+        renderer.setAssets(loadAssets(device, host, folder, player.requiredImages, player.requiredTexts))
+        renderer.warmUpFilters(player.filterTimeline.usedFilterNames)
         val level = player.level
         val settings = level.settings
         if (folder != null) {
@@ -394,8 +396,10 @@ private class Session(private val host: IosHost, json: String, private val contr
 @OptIn(ExperimentalEncodingApi::class)
 private suspend fun loadAssets(
     device: GfxDevice,
+    host: IosHost,
     folder: ChartFolder?,
-    images: List<String>
+    images: List<String>,
+    texts: List<String>
 ): SceneAssets {
     fun upload(pixels: IntArray, desc: GfxTextureDesc): GfxTexture {
         val rgba = ByteArray(pixels.size * 4)
@@ -408,24 +412,27 @@ private suspend fun loadAssets(
         return device.createTexture(desc, rgba)
     }
 
-    fun decode(bytes: ByteArray, repeat: Boolean, flipY: Boolean = true): GfxTexture {
+    fun flipRows(pixels: IntArray, width: Int, height: Int) {
+        for (y in 0 until height / 2) {
+            val top = y * width
+            val bottom = (height - 1 - y) * width
+            for (x in 0 until width) {
+                val first = pixels[top + x]
+                pixels[top + x] = pixels[bottom + x]
+                pixels[bottom + x] = first
+            }
+        }
+    }
+
+    fun decode(bytes: ByteArray, repeat: Boolean, flipY: Boolean = true, linear: Boolean = true): GfxTexture {
         val image = Image.makeFromEncoded(bytes).toComposeImageBitmap()
         val pixels = IntArray(image.width * image.height)
         image.readPixels(pixels)
-        if (flipY) {
-            // The shared scene shaders use bottom-origin UVs. Edge strips are authored top-down.
-            for (y in 0 until image.height / 2) {
-                val top = y * image.width
-                val bottom = (image.height - 1 - y) * image.width
-                for (x in 0 until image.width) {
-                    val first = pixels[top + x]
-                    pixels[top + x] = pixels[bottom + x]
-                    pixels[bottom + x] = first
-                }
-            }
-        }
-        val desc = if (flipY) GfxTextureDesc(image.width, image.height, clampToEdge = !repeat)
-            else GfxTextureDesc(image.width, image.height, GfxTextureFormat.RGBA8)
+        // The shared scene shaders use bottom-origin UVs. Edge strips are authored top-down.
+        if (flipY) flipRows(pixels, image.width, image.height)
+        // GLES uploads regular RGBA8 for chart and built-in art, so do not apply sRGB decoding.
+        val desc = GfxTextureDesc(image.width, image.height, GfxTextureFormat.RGBA8,
+            clampToEdge = !repeat, linearFilter = linear)
         return upload(pixels, desc)
     }
 
@@ -445,8 +452,29 @@ private suspend fun loadAssets(
     }
 
     val planets = buildMap<Int, GfxTexture> {
-        png("planets/planet_red.png")?.let { put(0, it) }
         png("planets/planet_blue.png")?.let { put(1, it) }
+        val bytes = ResourcePackManager.openAssetBytes("assets/planets/planet_red.png") ?: return@buildMap
+        val image = Image.makeFromEncoded(bytes).toComposeImageBitmap()
+        val red = IntArray(image.width * image.height)
+        image.readPixels(red)
+        flipRows(red, image.width, image.height)
+        val desc = GfxTextureDesc(image.width, image.height, GfxTextureFormat.RGBA8)
+        put(0, upload(red, desc))
+
+        // The GLES assets derive white and multi-planet sprites from the red sprite's shading.
+        val colors = intArrayOf(0xFFFFFF, 0x4DB300, 0xFFCC00, 0xB31AFF, 0xFF1AB3, 0xFF661A, 0x1ACCE6)
+        val detail = IntArray(red.size) { ((red[it] ushr 8) and 255) + (red[it] and 255) }
+        val peak = detail.max().coerceAtLeast(2).toFloat()
+        for ((index, color) in colors.withIndex()) {
+            val tinted = IntArray(red.size) { pixel ->
+                val shade = detail[pixel] / peak
+                val r = ((color ushr 16) * shade).toInt()
+                val g = (((color ushr 8) and 255) * shade).toInt()
+                val b = ((color and 255) * shade).toInt()
+                (red[pixel] and 0xFF000000.toInt()) or (r shl 16) or (g shl 8) or b
+            }
+            put(if (index == 0) -1 else index + 1, upload(tinted, desc))
+        }
     }
     fun embedded(path: String): Map<String, GfxTexture> {
         val json = ResourcePackManager.openAssetBytes("assets/$path")?.decodeToString() ?: return emptyMap()
@@ -455,17 +483,38 @@ private suspend fun loadAssets(
             for (match in pattern.findAll(json)) {
                 val key = match.groupValues[1]
                 val texture = runCatching {
-                    decode(Base64.Default.decode(match.groupValues[2]), false, flipY = key.isEmpty())
+                    decode(Base64.Default.decode(match.groupValues[2]), false,
+                        flipY = key.isEmpty(), linear = key != "basic")
                 }.getOrNull()
                 if (texture != null) put(key, texture)
             }
         }
     }
 
+    fun defaultBackground(): GfxTexture {
+        val size = 48
+        val pixels = IntArray(size * size) { index ->
+            val x = index % size
+            val y = index / size
+            val edge = minOf(x, y, size - 1 - x, size - 1 - y)
+            when (edge) {
+                0 -> 0x12FFFFFF
+                1 -> 0x08FFFFFF
+                else -> 0
+            }
+        }
+        return upload(pixels, GfxTextureDesc(size, size, GfxTextureFormat.RGBA8,
+            clampToEdge = false, linearFilter = false))
+    }
+
+    fun NSData.toByteArray() = ByteArray(length.toInt()).also { result ->
+        if (result.isNotEmpty()) result.usePinned { memcpy(it.addressOf(0), bytes, length) }
+    }
+
     return SceneAssets(
         holdTexture = embedded("hold/hold_texture.json")[""],
         trackEdgeTextures = embedded("tile/track-edge.json"),
-        tileTexture = png("tile/tile_cracks.png", true),
+        tileTexture = png("tile/tile_cracks.png", true) ?: png("texture.png", true),
         perlinTexture = png("tile/perlin.png", true),
         gemTexture = png("tile/gem_floorMesh.png"),
         floorGlowTexture = png("tile/floor-top-glow.png"),
@@ -474,14 +523,15 @@ private suspend fun loadAssets(
         iconAtlasRows = TileIcons.columns,
         iconSize = 0.52f,
         iconOutlineAtlas = icons("tile_icon_outlines.png", true),
+        defaultBgTileTexture = defaultBackground(),
         decorationTextures = images.map { path ->
             val bytes = withContext(Dispatchers.Default) {
-                val data = folder?.readAsset(path) ?: return@withContext null
-                val bytes = ByteArray(data.length.toInt())
-                if (bytes.isNotEmpty()) bytes.usePinned { memcpy(it.addressOf(0), data.bytes, data.length) }
-                bytes
+                folder?.readAsset(path)?.toByteArray()
             }
             bytes?.let { runCatching { decode(it, false) }.getOrNull() }
+        },
+        decorationTextTextures = texts.map { text ->
+            host.rasterizeDecoration(text)?.let { decode(it.toByteArray(), false) }
         },
         planetTextures = planets
     )
