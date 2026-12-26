@@ -3,6 +3,13 @@ import Compression
 import Foundation
 import zlib
 
+func chartText(_ data: Data) -> String? {
+    if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+        return String(data: data, encoding: .utf16)
+    }
+    return String(data: data, encoding: .utf8)
+}
+
 // Resolve files inside the ZIP without extracting provider-controlled paths onto disk.
 final class ChartZip: NSObject, ChartFolder {
     private struct Entry {
@@ -70,8 +77,8 @@ final class ChartZip: NSObject, ChartFolder {
         return parts.joined(separator: "/")
     }
 
-    static func scan(file: URL, title: String, provider: ChartFolder, receiver: LevelReceiver) {
-        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe), data.count >= 22,
+    static func scan(data: Data, file: URL, title: String, provider: ChartFolder, receiver: LevelReceiver) {
+        guard data.count >= 22,
               let end = stride(from: data.count - 22, through: max(0, data.count - 65557), by: -1)
                 .first(where: { data.number($0, 4) == 0x06054b50 && $0 + 22 + data.number($0 + 20, 2) == data.count }),
               data.number(end + 4, 4) == 0 else { return }
@@ -100,7 +107,7 @@ final class ChartZip: NSObject, ChartFolder {
             chartBytes += entry.size
             guard chartBytes <= 64 << 20 else { return }
             guard entry.size <= 32 << 20, let bytes = entry.read(data),
-                  let json = String(data: bytes, encoding: .utf8) else { continue }
+                  let json = chartText(bytes) else { continue }
             let prefix = name.lastIndex(of: "/").map { String(name[...$0]) } ?? ""
             let folder = ChartZip(file: file.lastPathComponent, provider: provider, prefix: prefix, entries: entries)
             receiver.add(json: json, title: title + "/" + name, directory: key + prefix,

@@ -44,78 +44,129 @@ private final class LevelSong: NSObject, SongTrack {
 private final class PickedFolder: NSObject, ChartFolder {
     private let root: URL
     private let directory: URL
+    private let singleFile: Bool
 
-    init(root: URL, directory: URL) {
+    init(root: URL, directory: URL, singleFile: Bool) {
+        self.singleFile = singleFile
         self.root = root
         self.directory = directory
     }
 
-    // Keep the original provider URL, and acquire access only for the current read.
+    // Some local Files URLs are already readable without opening an additional scope.
+    // Only balance access that was actually acquired, and coordinate each provider read.
+    private static func coordinated(_ url: URL, scopedAccess: Bool = true, read: (URL) throws -> Void) throws {
+        let scoped = scopedAccess && url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var failure: Error?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { item in
+            do { try read(item) } catch { failure = error }
+        }
+        if let error = coordinationError { throw error }
+        if let error = failure { throw error }
+    }
+
     func readAsset(relativePath: String) -> Data? {
-        guard root.startAccessingSecurityScopedResource() else { return nil }
-        defer { root.stopAccessingSecurityScopedResource() }
         let path = relativePath.replacingOccurrences(of: "\\", with: "/")
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0"),
               !path.contains(":"), !path.split(separator: "/").contains("..") else { return nil }
         let file = directory.appendingPathComponent(path)
+        // A copied document grants access to the archive itself, never to siblings.
+        if singleFile && file.standardizedFileURL != root.standardizedFileURL { return nil }
+        let scoped = !singleFile && root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
         let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         func contained(_ url: URL) -> Bool {
             let parts = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-            return parts.count > base.count && parts.starts(with: base)
+            return singleFile ? parts == base : parts.count > base.count && parts.starts(with: base)
         }
         guard contained(file) else { return nil }
-        var data: Data?
-        var error: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: file, options: .withoutChanges, error: &error) { url in
-            guard contained(url),
-                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                  values.isRegularFile == true, let size = values.fileSize, size > 0, size <= 128 * 1024 * 1024
-            else { return }
-            data = try? Data(contentsOf: url, options: .mappedIfSafe)
-        }
-        return error == nil ? data : nil
+        var result: Data?
+        do {
+            try Self.coordinated(file, scopedAccess: !singleFile) { url in
+                guard contained(url) else { return }
+                result = try Self.contents(url, limit: 128 << 20)
+            }
+        } catch { return nil }
+        return result
     }
 
-    static func scan(_ root: URL, receiver: LevelReceiver) {
-        guard root.startAccessingSecurityScopedResource() else {
-            DispatchQueue.main.async { receiver.finish(found: true) }
-            return
+    private static func contents(_ url: URL, limit: Int) throws -> Data {
+        let meta = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard meta.isRegularFile != false, meta.isSymbolicLink != true else {
+            throw CocoaError(.fileReadUnsupportedScheme)
         }
-        defer { root.stopAccessingSecurityScopedResource() }
-        var error: NSError?
-        var found = false
-        NSFileCoordinator().coordinate(readingItemAt: root, options: .withoutChanges, error: &error) { folder in
-            let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-            guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys),
-                options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                errorHandler: { _, _ in found = true; return true }) else {
-                found = true
-                return
-            }
-            for case let file as URL in files {
-                let ext = file.pathExtension.lowercased()
-                guard ext == "adofai" || ext == "zip" else { continue }
-                found = true
-                autoreleasepool {
-                    guard let meta = try? file.resourceValues(forKeys: keys),
-                          meta.isRegularFile == true, meta.isSymbolicLink != true,
-                          let size = meta.fileSize, size > 0, size <= 128 * 1024 * 1024 else { return }
-                    let parent = file.deletingLastPathComponent()
-                    let provider = PickedFolder(root: root, directory: parent)
-                    let title = file.pathComponents.dropFirst(folder.pathComponents.count).joined(separator: "/")
-                    if ext == "zip" {
-                        ChartZip.scan(file: file, title: title, provider: provider, receiver: receiver)
-                        return
+        if let size = meta.fileSize, size > limit { throw CocoaError(.fileReadTooLarge) }
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var data = Data()
+        while let part = try input.read(upToCount: min(1 << 20, limit + 1 - data.count)), !part.isEmpty {
+            guard data.count + part.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+            data.append(part)
+        }
+        guard !data.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        return data
+    }
+
+    static func scan(_ root: URL, folderOnly: Bool, receiver: LevelReceiver) {
+        let scoped = folderOnly && root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+        var files = [URL]()
+        var issue: String?
+        if folderOnly {
+            do {
+                // Release directory coordination before reading individual documents or parsing levels.
+                try coordinated(root, scopedAccess: false) { folder in
+                    guard let items = FileManager.default.enumerator(at: folder,
+                        includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles],
+                        errorHandler: { _, error in issue = error.localizedDescription; return true })
+                    else { throw CocoaError(.fileReadNoPermission) }
+                    for case let url as URL in items {
+                        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+                            items.skipDescendants()
+                            continue
+                        }
+                        let ext = url.pathExtension.lowercased()
+                        if ext == "adofai" || ext == "zip" { files.append(url) }
                     }
-                    guard size <= 32 * 1024 * 1024,
-                          let text = try? String(contentsOf: file, encoding: .utf8) else { return }
-                    receiver.add(json: text, title: title, directory: parent.absoluteString,
-                                 path: file.absoluteString, folder: provider)
+                }
+            } catch {
+                issue = error.localizedDescription
+            }
+        } else {
+            files = [root]
+        }
+
+        for file in files {
+            autoreleasepool {
+                let parent = file.deletingLastPathComponent()
+                let provider = PickedFolder(root: root, directory: parent, singleFile: !folderOnly)
+                let title = folderOnly
+                    ? file.pathComponents.dropFirst(root.pathComponents.count).joined(separator: "/")
+                    : file.lastPathComponent
+                do {
+                    try coordinated(file, scopedAccess: folderOnly) { url in
+                        switch file.pathExtension.lowercased() {
+                        case "zip":
+                            let data = try contents(url, limit: 128 << 20)
+                            ChartZip.scan(data: data, file: file, title: title, provider: provider, receiver: receiver)
+                        case "adofai":
+                            let bytes = try contents(url, limit: 32 << 20)
+                            guard let text = chartText(bytes) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+                            receiver.add(json: text, title: title, directory: parent.absoluteString,
+                                         path: file.absoluteString, folder: provider)
+                        default:
+                            issue = ".adofai / .zip"
+                        }
+                    }
+                } catch {
+                    if issue == nil { issue = title + " · " + error.localizedDescription }
                 }
             }
         }
-        let hasCandidates = found || error != nil
-        DispatchQueue.main.async { receiver.finish(found: hasCandidates) }
+        let found = !files.isEmpty || issue != nil
+        let detail = issue ?? (files.count == 1 ? files.first?.lastPathComponent : nil)
+        DispatchQueue.main.async { receiver.finish(found: found, issue: detail) }
     }
 }
 
@@ -132,6 +183,7 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
                                      format: "RGBA8", linear: true, clamp: true) as! ImageBinding
     private var loop: FrameLoop?
     private var receiver: LevelReceiver?
+    private var pickingFolder = false
     private var resourceReceiver: ResourceReceiver?
     weak var presenter: UIViewController?
 
@@ -168,15 +220,24 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         presenter.present(picker, animated: true)
     }
 
-    func pickLevel(receiver: LevelReceiver) {
-        guard let presenter = presenter, presenter.presentedViewController == nil else { return }
+    func pickLevel(receiver: LevelReceiver, folderOnly: Bool) {
+        guard let presenter = presenter, presenter.presentedViewController == nil else {
+            receiver.finish(found: true, issue: nil)
+            return
+        }
         self.receiver = receiver
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        pickingFolder = folderOnly
+        // Folder access is in place. Import a standalone chart or ZIP into the app's sandbox.
+        let chart = UTType(filenameExtension: "adofai") ?? .data
+        let types: [UTType] = folderOnly ? [.folder] : [.zip, chart]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !folderOnly)
+        picker.allowsMultipleSelection = false
         picker.delegate = self
         presenter.present(picker, animated: true)
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        receiver?.cancel()
         receiver = nil
         resourceReceiver = nil
     }
@@ -189,9 +250,17 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         }
         guard let selection = receiver else { return }
         receiver = nil
-        guard let folder = urls.first else { return }
+        guard let url = urls.first else {
+            selection.finish(found: true, issue: nil)
+            return
+        }
+        let folderOnly = pickingFolder
+        selection.scanning()
+        if controller.presentingViewController != nil && !controller.isBeingDismissed {
+            controller.dismiss(animated: true)
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            PickedFolder.scan(folder, receiver: selection)
+            PickedFolder.scan(url, folderOnly: folderOnly, receiver: selection)
         }
     }
 

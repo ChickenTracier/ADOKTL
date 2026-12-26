@@ -55,7 +55,7 @@ interface IosHost : MetalDriver {
     fun makeTrack(bytes: NSData, speed: Double, gain: Double, delay: Double): SongTrack?
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
-    fun pickLevel(receiver: LevelReceiver)
+    fun pickLevel(receiver: LevelReceiver, folderOnly: Boolean)
     fun pickResource(receiver: ResourceReceiver)
     fun getText(url: String, headers: Map<String, String>): String?
     fun openPack(source: String, progress: PackProgress): PackInput?
@@ -114,27 +114,47 @@ interface ChartFolder {
 class LevelReceiver internal constructor(
     private val selected: (FilePickResult) -> Unit,
     private val folders: MutableMap<String, ChartFolder>,
-    private val report: (String) -> Unit,
+    private val status: (String?, Boolean) -> Unit,
+    private val reading: String,
     private val failed: String,
     private val empty: String
 ) {
     private val entries = mutableListOf<LevelEntry>()
     private val directories = mutableMapOf<String, ChartFolder>()
+    private var invalidTitle: String? = null
 
-    // The picker calls add on its serial worker. Only finish publishes to Compose.
+    fun scanning() = status(reading, true)
+    fun cancel() = status(null, false)
+
+    // The picker calls add on a serial worker. Only finish publishes results to Compose.
     fun add(json: String, title: String, directory: String, path: String, folder: ChartFolder) {
-        if (runCatching { LevelParser.parse(json) }.isFailure) return
-        directories[directory] = folder
-        entries += LevelEntry(json, title, baseUri = directory, filePath = path)
-    }
-
-    fun finish(found: Boolean) {
-        if (entries.isEmpty()) {
-            report(if (found) failed else empty)
+        val text = json.removePrefix("\uFEFF")
+        if (runCatching { LevelParser.parse(text) }.isFailure) {
+            if (invalidTitle == null) invalidTitle = title
             return
         }
+        directories[directory] = folder
+        entries += LevelEntry(text, title, baseUri = directory, filePath = path)
+    }
+
+    fun finish(found: Boolean, issue: String?) {
+        if (entries.isEmpty()) {
+            val detail = issue ?: invalidTitle
+            status(when {
+                !detail.isNullOrBlank() -> "$failed · $detail"
+                found -> failed
+                else -> empty
+            }, false)
+            return
+        }
+        status(null, false)
         folders.putAll(directories)
-        selected(FilePickResult("", "", levels = entries.sortedBy { it.title.lowercase() }))
+        val single = entries.singleOrNull()
+        if (single != null) {
+            selected(FilePickResult(single.json, single.title, single.baseUri, filePath = single.filePath))
+        } else {
+            selected(FilePickResult("", "", levels = entries.sortedBy { it.title.lowercase() }))
+        }
     }
 }
 
@@ -145,15 +165,25 @@ fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
         onPickResourceFile = { selected -> host.pickResource(ResourceReceiver(selected)) },
         filePickerButton = { selected ->
             val strings = LocalStrings.current
-            val error = remember { mutableStateOf<String?>(null) }
-            Button(onClick = {
-                error.value = null
-                host.pickLevel(LevelReceiver(selected, folders, { error.value = it },
-                    strings.loadFailed, strings.levelsFoundCount(0)))
-            }) {
+            val busy = remember { mutableStateOf(false) }
+            val message = remember { mutableStateOf<String?>(null) }
+            fun open(folderOnly: Boolean) {
+                if (busy.value) return
+                busy.value = true
+                message.value = null
+                val receiver = LevelReceiver(selected, folders, { text, working ->
+                    busy.value = working
+                    message.value = text
+                }, strings.stageReadingFile, strings.errorFailedOpenFile, strings.levelsFoundCount(0))
+                host.pickLevel(receiver, folderOnly)
+            }
+            Button(onClick = { open(true) }, enabled = !busy.value) {
                 Text(strings.browseFolder)
             }
-            error.value?.let { Text(it) }
+            Button(onClick = { open(false) }, enabled = !busy.value) {
+                Text(strings.selectAdofaiFile + " (.adofai / ZIP)")
+            }
+            message.value?.let { Text(it) }
         },
         gameViewFactory = { json, directory, _, _, controls ->
             val session = remember(json, directory, controls) { Session(host, json, controls) }
