@@ -18,7 +18,7 @@
         };
         100000000000000000000003 = {
             isa = PBXGroup;
-            children = (100000000000000000000006, 100000000000000000000007, 3EF242ACC24BA58DAFF8B4E1, E2F53D8B6D246F671DD18ABC, 100000000000000000000004);
+            children = (100000000000000000000006, ABCDEF123456789ABCDEF101, 100000000000000000000007, 3EF242ACC24BA58DAFF8B4E1, E2F53D8B6D246F671DD18ABC, 100000000000000000000004);
             sourceTree = "<group>";
         };
         100000000000000000000004 = {
@@ -38,6 +38,8 @@
             productReference = 100000000000000000000008;
             productType = "com.apple.product-type.application";
         };
+        ABCDEF123456789ABCDEF101 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = ../../Vorbis.c; sourceTree = "<group>"; };
+        ABCDEF123456789ABCDEF102 = {isa = PBXBuildFile; fileRef = ABCDEF123456789ABCDEF101; };
         100000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../AppDelegate.swift; sourceTree = "<group>"; };
         100000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../MetalRenderer.swift; sourceTree = "<group>"; };
         3EF242ACC24BA58DAFF8B4E1 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../ChartZip.swift; sourceTree = "<group>"; };
@@ -50,7 +52,7 @@
             files = ();
             inputPaths = ();
             name = "Build Kotlin framework, resources and Metal shaders";
-            outputPaths = ();
+            outputPaths = ("$(SRCROOT)/../stb_vorbis.c");
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/sh;
             shellScript = "/bin/sh \"$SRCROOT/../../build-ios.sh\"";
@@ -58,7 +60,7 @@
         100000000000000000000011 = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (100000000000000000000013, 100000000000000000000014, FEB99FD288BEDD8DF23DF448, 62EACD6E4283B7D5083A56C8);
+            files = (ABCDEF123456789ABCDEF102, 100000000000000000000013, 100000000000000000000014, FEB99FD288BEDD8DF23DF448, 62EACD6E4283B7D5083A56C8);
             runOnlyForDeploymentPostprocessing = 0;
         };
         100000000000000000000012 = {
@@ -112,6 +114,7 @@
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
                 FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)");
+                SWIFT_OBJC_BRIDGING_HEADER = "../../Vorbis.h";
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_FILE = "../../Info.plist";
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -132,6 +135,7 @@
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
                 FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)");
+                SWIFT_OBJC_BRIDGING_HEADER = "../../Vorbis.h";
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_FILE = "../../Info.plist";
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
