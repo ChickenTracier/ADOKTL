@@ -18,7 +18,7 @@
         };
         100000000000000000000003 = {
             isa = PBXGroup;
-            children = (100000000000000000000006, 100000000000000000000007, E2F53D8B6D246F671DD18ABC, 100000000000000000000004);
+            children = (100000000000000000000006, 100000000000000000000007, 3EF242ACC24BA58DAFF8B4E1, E2F53D8B6D246F671DD18ABC, 100000000000000000000004);
             sourceTree = "<group>";
         };
         100000000000000000000004 = {
@@ -40,6 +40,7 @@
         };
         100000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../AppDelegate.swift; sourceTree = "<group>"; };
         100000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../MetalRenderer.swift; sourceTree = "<group>"; };
+        3EF242ACC24BA58DAFF8B4E1 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../ChartZip.swift; sourceTree = "<group>"; };
         E2F53D8B6D246F671DD18ABC = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../ResourceImport.swift; sourceTree = "<group>"; };
         100000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = ADOKTL.app; sourceTree = BUILT_PRODUCTS_DIR; };
         100000000000000000000010 = {
@@ -57,7 +58,7 @@
         100000000000000000000011 = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (100000000000000000000013, 100000000000000000000014, 62EACD6E4283B7D5083A56C8);
+            files = (100000000000000000000013, 100000000000000000000014, FEB99FD288BEDD8DF23DF448, 62EACD6E4283B7D5083A56C8);
             runOnlyForDeploymentPostprocessing = 0;
         };
         100000000000000000000012 = {
@@ -68,6 +69,7 @@
         };
         100000000000000000000013 = {isa = PBXBuildFile; fileRef = 100000000000000000000006; };
         100000000000000000000014 = {isa = PBXBuildFile; fileRef = 100000000000000000000007; };
+        FEB99FD288BEDD8DF23DF448 = {isa = PBXBuildFile; fileRef = 3EF242ACC24BA58DAFF8B4E1; };
         62EACD6E4283B7D5083A56C8 = {isa = PBXBuildFile; fileRef = E2F53D8B6D246F671DD18ABC; };
         100000000000000000000002 = {
             isa = XCConfigurationList;

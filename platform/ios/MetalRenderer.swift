@@ -71,7 +71,7 @@ private final class PickedFolder: NSObject, ChartFolder {
                   let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   values.isRegularFile == true, let size = values.fileSize, size > 0, size <= 128 * 1024 * 1024
             else { return }
-            data = try? Data(contentsOf: url)
+            data = try? Data(contentsOf: url, options: .mappedIfSafe)
         }
         return error == nil ? data : nil
     }
@@ -93,17 +93,24 @@ private final class PickedFolder: NSObject, ChartFolder {
                 return
             }
             for case let file as URL in files {
-                guard file.pathExtension.lowercased() == "adofai" else { continue }
+                let ext = file.pathExtension.lowercased()
+                guard ext == "adofai" || ext == "zip" else { continue }
                 found = true
                 autoreleasepool {
                     guard let meta = try? file.resourceValues(forKeys: keys),
                           meta.isRegularFile == true, meta.isSymbolicLink != true,
-                          let size = meta.fileSize, size > 0, size <= 32 * 1024 * 1024,
-                          let text = try? String(contentsOf: file, encoding: .utf8) else { return }
+                          let size = meta.fileSize, size > 0, size <= 128 * 1024 * 1024 else { return }
                     let parent = file.deletingLastPathComponent()
+                    let provider = PickedFolder(root: root, directory: parent)
                     let title = file.pathComponents.dropFirst(folder.pathComponents.count).joined(separator: "/")
-                    receiver.add(json: text, title: title, directory: parent.absoluteString, path: file.absoluteString,
-                                 folder: PickedFolder(root: root, directory: parent))
+                    if ext == "zip" {
+                        ChartZip.scan(file: file, title: title, provider: provider, receiver: receiver)
+                        return
+                    }
+                    guard size <= 32 * 1024 * 1024,
+                          let text = try? String(contentsOf: file, encoding: .utf8) else { return }
+                    receiver.add(json: text, title: title, directory: parent.absoluteString,
+                                 path: file.absoluteString, folder: provider)
                 }
             }
         }
