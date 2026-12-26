@@ -1,3 +1,4 @@
+import AVFoundation
 import AdoktlKit
 import MetalKit
 import UIKit
@@ -6,6 +7,38 @@ import UniformTypeIdentifiers
 private struct ImageBinding {
     let texture: MTLTexture
     let sampler: MTLSamplerState
+}
+
+private final class LevelSong: NSObject, SongTrack {
+    private let audio: AVAudioPlayer
+    private let delay: Double
+    private var scheduledTime = 0.0
+
+    init(data: Data, speed: Double, gain: Double, delay: Double) throws {
+        audio = try AVAudioPlayer(data: data)
+        self.delay = delay
+        super.init()
+        audio.enableRate = true
+        audio.rate = Float(min(max(speed, 0.5), 2))
+        audio.volume = Float(min(max(gain, 0), 1))
+        audio.prepareToPlay()
+    }
+
+    func play(elapsed: Double) {
+        audio.stop()
+        let position = max(0, elapsed - delay) * Double(audio.rate)
+        guard position < audio.duration else { return }
+        audio.currentTime = position
+        scheduledTime = audio.deviceCurrentTime + max(0, delay - elapsed)
+        audio.play(atTime: scheduledTime)
+    }
+
+    func halt() { audio.stop() }
+
+    func clock() -> Double {
+        guard audio.isPlaying, audio.deviceCurrentTime >= scheduledTime else { return -1 }
+        return delay + audio.currentTime / Double(audio.rate)
+    }
 }
 
 private final class PickedFolder: NSObject, ChartFolder {
@@ -93,6 +126,19 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     private var loop: FrameLoop?
     private var receiver: LevelReceiver?
     weak var presenter: UIViewController?
+
+    func makeTrack(bytes: Data, speed: Double, gain: Double, delay: Double) -> SongTrack? {
+        do {
+            return try LevelSong(data: bytes, speed: speed, gain: gain, delay: delay)
+        } catch {
+            NSLog("ADOKTL audio: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
+    func suspendPlayback() {
+        loop?.suspendPlayback()
+    }
 
     func surface() -> UIView { view }
 

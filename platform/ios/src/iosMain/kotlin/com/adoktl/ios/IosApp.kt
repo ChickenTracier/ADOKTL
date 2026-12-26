@@ -14,7 +14,9 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.viewinterop.UIKitView
 import androidx.compose.ui.window.ComposeUIViewController
 import com.adoktl.level.LevelParser
+import com.adoktl.play.LevelLoadCoordinator
 import com.adoktl.play.LevelPlayer
+import com.adoktl.play.resolvePlaybackElapsed
 import com.adoktl.play.PlayState
 import com.adoktl.render.gfx.*
 import com.adoktl.render.scene.SceneRenderer
@@ -37,9 +39,17 @@ import platform.UIKit.UIViewController
 interface FrameLoop {
     fun frame(width: Int, height: Int, timestamp: Double)
     fun tap()
+    fun suspendPlayback()
+}
+
+interface SongTrack {
+    fun play(elapsed: Double)
+    fun halt()
+    fun clock(): Double
 }
 
 interface IosHost : MetalDriver {
+    fun makeTrack(bytes: NSData, speed: Double, gain: Double, delay: Double): SongTrack?
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
     fun pickLevel(receiver: LevelReceiver)
@@ -108,11 +118,15 @@ fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
     )
 }
 
-private class Session(host: IosHost, json: String, private val controls: GameControls) : FrameLoop {
+private class Session(private val host: IosHost, json: String, private val controls: GameControls) : FrameLoop {
     private val device = MetalDevice(host)
     private val renderer = SceneRenderer(device)
     private val player = LevelPlayer(LevelParser.parse(json))
     private var lastTime = 0.0
+    private var track: SongTrack? = null
+    private var clockStart: Long? = null
+    private var audioStart = 0L
+    private var scrubbing = false
 
     init {
         controls.togglePause = {
@@ -121,14 +135,23 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
                 PlayState.PAUSED -> player.resume()
                 else -> player.start(manual = player.manualMode)
             }
+            resetClock()
         }
-        controls.restart = { player.start(manual = player.manualMode) }
-        controls.seekTo = { time, _ -> player.seekToLevelTime(time) }
+        controls.restart = {
+            player.start(manual = player.manualMode)
+            resetClock()
+        }
+        controls.seekTo = { time, dragging ->
+            scrubbing = dragging
+            player.seekToLevelTime(time)
+            resetClock()
+        }
         controls.stepTile = { delta ->
             val chart = player.chart
             if (chart.count > 0) {
                 val tile = (player.currentTile + delta).coerceIn(0, chart.count - 1)
                 player.seekToLevelTime(chart.tileStartTimes[tile])
+                resetClock()
             }
         }
         controls.setManual = { player.manualMode = it }
@@ -136,7 +159,41 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
 
     suspend fun prepare(folder: ChartFolder?) {
         renderer.setAssets(loadAssets(device, folder, player.requiredImages))
+        val level = player.level
+        val settings = level.settings
+        val song = settings.songFilename.trim()
+        if (folder != null && song.isNotEmpty()) {
+            val data = withContext(Dispatchers.Default) { folder.readAsset(song) }
+            if (data != null) {
+                val delay = LevelLoadCoordinator.computeSyncTiming(level, player.chart).first
+                track = host.makeTrack(data, settings.pitch / 100.0, settings.volume / 100.0, delay)
+            }
+        }
         player.start()
+    }
+
+    private fun resetClock() {
+        track?.halt()
+        clockStart = null
+        lastTime = 0.0
+    }
+
+    override fun suspendPlayback() {
+        if (player.state == PlayState.PLAYING) player.pause()
+        resetClock()
+    }
+
+    private fun advance(dt: Double, timestamp: Double) {
+        val now = (timestamp * 1_000_000_000).toLong()
+        val start = clockStart ?: (now - (player.elapsed * 1_000_000_000).toLong()).also {
+            audioStart = now
+            track?.play(player.elapsed)
+        }
+        val hardware = track?.clock()?.takeIf { it >= 0.0 }
+        val synced = resolvePlaybackElapsed(now, start, audioStart, player.elapsed, hardware, hardware != null)
+        clockStart = synced.updatedStartNanos
+        player.update(dt, synced.elapsed)
+        if (player.state != PlayState.PLAYING) resetClock()
     }
 
     override fun tap() {
@@ -147,7 +204,7 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
         if (width <= 0 || height <= 0) return
         val dt = if (lastTime == 0.0) 0.0 else (timestamp - lastTime).coerceIn(0.0, 0.1)
         lastTime = timestamp
-        if (player.state == PlayState.PLAYING) player.update(dt)
+        if (!scrubbing && player.state == PlayState.PLAYING) advance(dt, timestamp)
         val snapshot = player.snapshot(dt, viewportAspect = width.toDouble() / height)
         renderer.beginFrame(width, height, snapshot.background)
         renderer.render(snapshot)
@@ -155,6 +212,8 @@ private class Session(host: IosHost, json: String, private val controls: GameCon
     }
 
     fun close() {
+        resetClock()
+        track = null
         controls.togglePause = {}
         controls.restart = {}
         controls.seekTo = { _, _ -> }
