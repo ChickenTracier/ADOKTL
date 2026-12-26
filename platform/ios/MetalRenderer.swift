@@ -48,46 +48,94 @@ private struct PipelineKey: Hashable {
     let layout: Data
 }
 
-private final class LevelSong: NSObject, SongTrack {
-    private let audio: AVAudioPlayer
-    private let delay: Double
+private final class AudioStem {
+    let audio: AVAudioPlayer
+    private let origin: Double
     private var scheduledTime = 0.0
 
-    init(data: Data, speed: Double, gain: Double, delay: Double) throws {
-        audio = try AVAudioPlayer(data: data)
-        self.delay = delay
-        super.init()
-        audio.enableRate = true
+    init(audio: AVAudioPlayer, origin: Double, speed: Double = 1, gain: Double = 1) {
+        self.audio = audio
+        self.origin = origin
+        audio.enableRate = abs(speed - 1) > 0.0001
         audio.rate = Float(min(max(speed, 0.5), 2))
         audio.volume = Float(min(max(gain, 0), 1))
-        audio.prepareToPlay()
     }
 
-    func play(elapsed: Double, lead: Double) -> Double {
-        audio.stop()
-        let position = max(0, elapsed - delay) * Double(audio.rate)
-        guard position < audio.duration else { return audio.deviceCurrentTime + lead }
+    func seek(elapsed: Double) -> Bool {
+        let position = max(0, elapsed - origin) * Double(audio.rate)
+        guard position < audio.duration else { return false }
         audio.currentTime = position
-        audio.prepareToPlay()
-        let anchor = audio.deviceCurrentTime + lead
-        scheduledTime = anchor + max(0, delay - elapsed)
-        audio.play(atTime: scheduledTime)
-        return anchor
+        return audio.prepareToPlay()
     }
 
-    func halt() { audio.stop() }
+    func play(elapsed: Double, anchor: Double) -> Bool {
+        scheduledTime = anchor + max(0, origin - elapsed)
+        return audio.play(atTime: scheduledTime)
+    }
 
-    func clock() -> Double {
-        guard audio.isPlaying, audio.deviceCurrentTime >= scheduledTime else { return -1 }
-        return delay + audio.currentTime / Double(audio.rate)
+    func clock() -> Double? {
+        guard audio.isPlaying, audio.deviceCurrentTime >= scheduledTime else { return nil }
+        return origin + audio.currentTime / Double(audio.rate)
+    }
+
+    static func makeWav(pcm: Data, sampleRate: UInt32) -> Data {
+        let size = UInt32(pcm.count)
+        var wav = Data(capacity: pcm.count + 44)
+        func append<T: FixedWidthInteger>(_ number: T) {
+            var value = number.littleEndian
+            withUnsafeBytes(of: &value) { wav.append(contentsOf: $0) }
+        }
+        wav.append(contentsOf: "RIFF".utf8)
+        append(36 + size)
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1)) // PCM
+        append(UInt16(2)) // Stereo
+        append(sampleRate)
+        append(sampleRate * 4)
+        append(UInt16(4))
+        append(UInt16(16))
+        wav.append(contentsOf: "data".utf8)
+        append(size)
+        wav.append(pcm)
+        return wav
     }
 }
 
-private final class HitVoice {
-    let audio: AVAudioPlayer
-    var busyUntil = 0.0
+private final class LevelSong: NSObject, SongTrack {
+    private let song: AudioStem?
+    private let hits: AudioStem?
 
-    init(_ audio: AVAudioPlayer) { self.audio = audio }
+    init(song: AudioStem?, hits: AudioStem?) {
+        self.song = song
+        self.hits = hits
+    }
+
+    func play(elapsed: Double) -> Double {
+        halt()
+        let stems = [song, hits].compactMap { $0 }.filter { $0.seek(elapsed: elapsed) }
+        guard let first = stems.first else { return -1 }
+        let lead = 0.08
+        let anchor = first.audio.deviceCurrentTime + lead
+        let hostStart = CACurrentMediaTime() + lead
+        var started = false
+        for stem in stems {
+            if stem.play(elapsed: elapsed, anchor: anchor) { started = true }
+        }
+        return started ? hostStart : -1
+    }
+
+    func halt() {
+        song?.audio.stop()
+        hits?.audio.stop()
+    }
+
+    func clock() -> Double { hits?.clock() ?? song?.clock() ?? -1 }
+
+    func setHitsEnabled(enabled: Bool) {
+        let volume: Float = enabled ? 1 : 0
+        if let audio = hits?.audio, audio.volume != volume { audio.volume = volume }
+    }
 }
 
 private final class PickedFolder: NSObject, ChartFolder {
@@ -251,33 +299,6 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     private lazy var white = texture(width: 1, height: 1, pixels: Data(repeating: 255, count: 4),
                                      format: "RGBA8", linear: true, clamp: true, mipmapped: false) as! ImageBinding
     private var loop: FrameLoop?
-    private var hits = [String: [HitVoice]]()
-    private lazy var hitClock: AVAudioPlayer? = {
-        // A short silent WAV keeps the shared device clock moving through countdowns and gaps.
-        let sampleRate: UInt32 = 44_100
-        let pcmSize = sampleRate / 10 * 2
-        var data = Data()
-        func append<T: FixedWidthInteger>(_ number: T) {
-            var value = number.littleEndian
-            withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
-        }
-        data.append(contentsOf: "RIFF".utf8)
-        append(36 + pcmSize)
-        data.append(contentsOf: "WAVEfmt ".utf8)
-        append(UInt32(16))
-        append(UInt16(1)) // PCM
-        append(UInt16(1)) // Mono
-        append(sampleRate)
-        append(sampleRate * 2)
-        append(UInt16(2))
-        append(UInt16(16))
-        data.append(contentsOf: "data".utf8)
-        append(pcmSize)
-        data.append(Data(repeating: 0, count: Int(pcmSize)))
-        let player = try? AVAudioPlayer(data: data)
-        player?.numberOfLoops = -1
-        return player
-    }()
 
     private nonisolated func activatePlayback() throws {
         let session = AVAudioSession.sharedInstance()
@@ -287,75 +308,22 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         try session.setActive(true)
     }
 
-    func prepareHit(key: String, bytes: Data) {
-        guard hits[key] == nil else { return }
-        do {
-            try activatePlayback()
-            let sample = try AVAudioPlayer(data: bytes)
-            sample.prepareToPlay()
-            hits[key] = [HitVoice(sample)]
-        } catch {
-            NSLog("ADOKTL hit %@: %@", key, error.localizedDescription)
-        }
-    }
-
-    func startHitClock() -> Double {
-        guard !hits.isEmpty, let clock = hitClock, clock.play() else { return -1 }
-        return clock.deviceCurrentTime
-    }
-
-    func hitDeviceTime() -> Double {
-        guard !hits.isEmpty else { return -1 }
-        return hitClock?.deviceCurrentTime ?? -1
-    }
-
-    func scheduleHit(key: String, gain: Double, deviceTime: Double) {
-        guard let pool = hits[key], let first = pool.first else { return }
-        let now = first.audio.deviceCurrentTime
-        guard deviceTime >= now else { return }
-        let voice: HitVoice
-        // Scheduled players may not report isPlaying yet. Reuse only completed voices.
-        if let idle = pool.first(where: { $0.busyUntil <= now }) {
-            voice = idle
-        } else if pool.count < 32, let data = first.audio.data, let extra = try? AVAudioPlayer(data: data) {
-            voice = HitVoice(extra)
-            hits[key, default: []].append(voice)
-        } else {
-            return
-        }
-        voice.audio.currentTime = 0
-        voice.audio.volume = Float(min(1, max(0, gain)))
-        voice.audio.prepareToPlay()
-        if voice.audio.play(atTime: deviceTime) { voice.busyUntil = deviceTime + voice.audio.duration }
-    }
-
-    func stopHits() {
-        for voices in hits.values {
-            for voice in voices {
-                voice.audio.stop()
-                voice.busyUntil = 0
-            }
-        }
-    }
-
-    func stopHitClock() {
-        if !hits.isEmpty { hitClock?.stop() }
-    }
-
-    func clearHits() {
-        stopHits()
-        stopHitClock()
-        hits.removeAll()
-    }
     private var receiver: LevelReceiver?
     private var pickingFolder = false
     private var resourceReceiver: ResourceReceiver?
     weak var presenter: UIViewController?
 
-    nonisolated func makeTrack(bytes: Data, speed: Double, gain: Double, delay: Double) -> SongTrack? {
+    nonisolated func makeTrack(song: Data?, hits: Data?, hitRate: Int32, speed: Double, gain: Double,
+                               musicDelay: Double, hitOrigin: Double) -> SongTrack? {
+        guard song != nil || hits != nil else { return nil }
         do {
             try activatePlayback()
-            let data: Data
+        } catch {
+            NSLog("ADOKTL audio session: %@", error.localizedDescription)
+            return nil
+        }
+        let music = song.flatMap { bytes -> AudioStem? in
+            var data = bytes
             if bytes.starts(with: "OggS".utf8) {
                 var length: Int32 = 0
                 let pcm = bytes.withUnsafeBytes { buffer in
@@ -366,14 +334,25 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
                     return nil
                 }
                 data = Data(bytesNoCopy: pcm, count: Int(length), deallocator: .free)
-            } else {
-                data = bytes
             }
-            return try LevelSong(data: data, speed: speed, gain: gain, delay: delay)
-        } catch {
-            NSLog("ADOKTL audio: %@", error.localizedDescription)
-            return nil
+            do {
+                return AudioStem(audio: try AVAudioPlayer(data: data), origin: musicDelay, speed: speed, gain: gain)
+            } catch {
+                NSLog("ADOKTL music: %@", error.localizedDescription)
+                return nil
+            }
         }
+        let hitTrack = hits.flatMap { pcm -> AudioStem? in
+            let wav = AudioStem.makeWav(pcm: pcm, sampleRate: UInt32(hitRate))
+            do {
+                return AudioStem(audio: try AVAudioPlayer(data: wav), origin: hitOrigin)
+            } catch {
+                NSLog("ADOKTL hit track: %@", error.localizedDescription)
+                return nil
+            }
+        }
+        guard music != nil || hitTrack != nil else { return nil }
+        return LevelSong(song: music, hits: hitTrack)
     }
 
     func suspendPlayback() {

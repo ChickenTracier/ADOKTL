@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.viewinterop.UIKitView
 import androidx.compose.ui.window.ComposeUIViewController
 import com.adoktl.audio.HitsoundType
+import com.adoktl.audio.PcmMixer
 import com.adoktl.level.LevelParser
 import com.adoktl.play.LevelLoadCoordinator
 import com.adoktl.play.LevelPlayer
@@ -35,6 +36,8 @@ import kotlinx.cinterop.usePinned
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
 import platform.Foundation.NSData
@@ -52,20 +55,15 @@ interface FrameLoop {
 }
 
 interface SongTrack {
-    fun play(elapsed: Double, lead: Double): Double
+    fun play(elapsed: Double): Double
     fun halt()
     fun clock(): Double
+    fun setHitsEnabled(enabled: Boolean)
 }
 
 interface IosHost : MetalDriver {
-    fun makeTrack(bytes: NSData, speed: Double, gain: Double, delay: Double): SongTrack?
-    fun prepareHit(key: String, bytes: NSData)
-    fun startHitClock(): Double
-    fun hitDeviceTime(): Double
-    fun scheduleHit(key: String, gain: Double, deviceTime: Double)
-    fun stopHits()
-    fun stopHitClock()
-    fun clearHits()
+    fun makeTrack(song: NSData?, hits: NSData?, hitRate: Int, speed: Double, gain: Double,
+                  musicDelay: Double, hitOrigin: Double): SongTrack?
     fun rasterizeDecoration(text: String): NSData?
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
@@ -226,17 +224,11 @@ private class Session(private val host: IosHost, json: String, private val contr
     private val device = MetalDevice(host)
     private val renderer = SceneRenderer(device)
     private val player = LevelPlayer(LevelParser.parse(json))
-    private val hitEvents = player.hitEventsForSynthesis()
-    private val syncTiming = LevelLoadCoordinator.computeSyncTiming(player.level, player.chart)
     private var lastTick = 0.0
     private var renderDelta = 0.0
     private var track: SongTrack? = null
-    private val samples = mutableMapOf<String, String>()
     private var clockStart: Long? = null
     private var audioStart = 0L
-    private var hitEpoch = Double.NaN
-    private var nextHit = 0
-    private var hitsEnabled = false
     private var scrubbing = false
     override val playing: Boolean get() = !scrubbing && player.state == PlayState.PLAYING
 
@@ -274,32 +266,45 @@ private class Session(private val host: IosHost, json: String, private val contr
         renderer.warmUpFilters(player.filterTimeline.usedFilterNames)
         val level = player.level
         val settings = level.settings
-        if (folder != null) {
-            track = withContext(Dispatchers.Default) {
-                val data = folder.readSong(settings.songFilename.trim(), settings.song.trim()) ?: return@withContext null
-                host.makeTrack(data, settings.pitch / 100.0, settings.volume / 100.0, syncTiming.first)
-            }
-        }
-        for (type in LevelLoadCoordinator.collectNeededHitsoundTypes(hitEvents)) {
-            val key = if (type.startsWith("snd")) type else HitsoundType.fromString(type).key
-            samples[type] = key
-            if (key.isBlank() || '/' in key) continue
-            val wav = ResourcePackManager.openAssetBytes("sounds/$key.wav") ?: continue
-            if (wav.isNotEmpty()) wav.usePinned {
-                host.prepareHit(key, NSData.create(bytes = it.addressOf(0), length = wav.size.toULong()))
-            }
+        val (musicDelay, hitOrigin) = LevelLoadCoordinator.computeSyncTiming(level, player.chart)
+        track = withContext(Dispatchers.Default) {
+            val song = folder?.readSong(settings.songFilename.trim(), settings.song.trim())
+            val hits = synthesizeLevelHits()
+            host.makeTrack(song, hits, PcmMixer.SAMPLE_RATE_INT, settings.pitch / 100.0,
+                settings.volume / 100.0, musicDelay, hitOrigin)
         }
         player.start()
     }
 
+    private suspend fun synthesizeLevelHits(): NSData? {
+        val context = currentCoroutineContext()
+        val events = player.hitEventsForSynthesis().filter { it.time.isFinite() && it.time >= 0.0 &&
+            it.volume.isFinite() && it.volume > 0.0 && it.type != "None" }
+        if (events.isEmpty()) return null
+        val sounds = mutableMapOf<String, ByteArray>()
+        val keys = mutableMapOf<String, String>()
+        for (type in LevelLoadCoordinator.collectNeededHitsoundTypes(events)) {
+            if (!context.isActive) return null
+            val key = if (type.startsWith("snd")) type else HitsoundType.fromString(type).key
+            if (key.isEmpty() || '/' in key || '\\' in key) continue
+            val pcm = sounds.getOrPut(key) {
+                ResourcePackManager.openAssetBytes("sounds/$key.wav")?.let { PcmMixer.decodeWavPcmOrNull(it) }
+                    ?: ByteArray(0)
+            }
+            if (pcm.isNotEmpty()) keys[type] = key
+        }
+        val resolved = events.mapNotNull { hit -> keys[hit.type]?.let { hit.copy(type = it) } }
+        val duration = resolved.lastOrNull()?.time ?: return null
+        val pcm = PcmMixer.synthesizeHitsoundTrack(resolved, sounds, duration, isCancelled = { !context.isActive })
+            ?: return null
+        return pcm.usePinned { NSData.create(bytes = it.addressOf(0), length = pcm.size.toULong()) }
+    }
+
     private fun resetClock() {
         track?.halt()
-        host.stopHits()
-        host.stopHitClock()
         clockStart = null
         lastTick = 0.0
         renderDelta = 0.0
-        hitsEnabled = false
         host.redraw()
     }
 
@@ -310,54 +315,19 @@ private class Session(private val host: IosHost, json: String, private val contr
 
     private fun advance(dt: Double, timestamp: Double) {
         val now = (timestamp * 1_000_000_000).toLong()
+        track?.setHitsEnabled(controls.appSettings.hitsoundEnabled)
         val start = clockStart ?: run {
             val elapsed = player.elapsed
-            val hitsClock = host.startHitClock()
-            val lead = if (track != null || hitsClock >= 0.0) 0.08 else 0.0
-            val anchor = track?.play(elapsed, lead) ?: (hitsClock + lead)
-            hitEpoch = if (anchor >= 0.0) anchor - elapsed else Double.NaN
-            audioStart = now + (lead * 1_000_000_000).toLong()
+            val anchor = track?.play(elapsed)?.takeIf { it >= 0.0 } ?: timestamp
+            audioStart = (anchor * 1_000_000_000).toLong()
             (audioStart - (elapsed * 1_000_000_000).toLong()).also { clockStart = it }
         }
-        scheduleHits()
         if (now < audioStart) return
-        val deviceTime = host.hitDeviceTime()
-        val hardware = (deviceTime - hitEpoch).takeIf { deviceTime >= 0.0 && it >= 0.0 }
-            ?: track?.clock()?.takeIf { it >= 0.0 }
+        val hardware = track?.clock()?.takeIf { it >= 0.0 }
         val synced = resolvePlaybackElapsed(now, start, audioStart, player.elapsed, hardware, hardware != null)
         clockStart = synced.updatedStartNanos
         player.update(dt, synced.elapsed)
         if (player.state != PlayState.PLAYING) resetClock()
-    }
-
-    private fun scheduleHits() {
-        val enabled = controls.appSettings.hitsoundEnabled
-        if (!enabled) {
-            if (hitsEnabled) host.stopHits()
-            hitsEnabled = false
-            return
-        }
-        val now = host.hitDeviceTime()
-        if (now < 0.0 || !hitEpoch.isFinite()) return
-        val hitOrigin = syncTiming.second
-        if (!hitsEnabled) {
-            val from = maxOf(player.elapsed, now - hitEpoch)
-            val index = hitEvents.binarySearch { (it.time + hitOrigin).compareTo(from) }
-            nextHit = if (index < 0) -index - 1 else index
-            while (nextHit > 0 && hitEvents[nextHit - 1].time + hitOrigin == from) nextHit--
-            hitsEnabled = true
-        }
-        // Queue on the same output clock as the song, ahead of the Metal frame.
-        val horizon = now + 0.5
-        while (nextHit < hitEvents.size) {
-            val hit = hitEvents[nextHit]
-            val at = hitEpoch + (hitOrigin + hit.time)
-            if (at > horizon) break
-            nextHit++
-            if (at < now) continue
-            val key = samples[hit.type] ?: continue
-            if (key.isNotEmpty() && hit.volume > 0.0) host.scheduleHit(key, hit.volume, at)
-        }
     }
 
     override fun tap() {
@@ -383,7 +353,6 @@ private class Session(private val host: IosHost, json: String, private val contr
     fun close() {
         resetClock()
         track = null
-        host.clearHits()
         controls.togglePause = {}
         controls.restart = {}
         controls.seekTo = { _, _ -> }
