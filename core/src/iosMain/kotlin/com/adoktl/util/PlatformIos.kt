@@ -1,12 +1,18 @@
 package com.adoktl.util
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.updateAndGet
 import platform.Foundation.NSDate
 import platform.Foundation.timeIntervalSince1970
 
 actual fun currentTimeMillis(): Long = (NSDate().timeIntervalSince1970 * 1000).toLong()
 
+object IosHttp {
+    lateinit var get: (String, Map<String, String>) -> String?
+}
+
 actual fun httpGetText(url: String, headers: Map<String, String>): String =
-    error("Update checks are unavailable on iOS")
+    IosHttp.get(url, headers) ?: error("iOS HTTP request failed")
 
 actual fun availableParallelism(): Int = 1
 
@@ -17,13 +23,10 @@ actual fun runParallelWorkers(workerCount: Int, block: (workerIndex: Int) -> Uni
 }
 
 actual class AtomicCounter actual constructor(initial: Int) {
-    private var value: Int = initial
-    actual fun get(): Int = value
-    actual fun incrementAndGet(): Int = ++value
-    actual fun addAndGet(delta: Int): Int {
-        value += delta
-        return value
-    }
+    private val value = MutableStateFlow(initial)
+    actual fun get(): Int = value.value
+    actual fun incrementAndGet(): Int = addAndGet(1)
+    actual fun addAndGet(delta: Int): Int = value.updateAndGet { it + delta }
 }
 
 actual class MonotonicProgress actual constructor(

@@ -6,11 +6,17 @@ private final class DownloadResult {
     let done = DispatchSemaphore(value: 0)
     var file: URL?
 
-    func fetch(url: URL, progress: PackProgress) -> URL? {
-        let task = URLSession.shared.downloadTask(with: url) { location, response, error in
+    func fetch(url: URL, headers: [String: String] = [:], progress: PackProgress? = nil) -> URL? {
+        guard !Thread.isMainThread, url.scheme?.lowercased() == "https" else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.allHTTPHeaderFields = headers
+        let limit: Int64 = progress == nil ? 4 << 20 : 512 << 20
+        let task = URLSession.shared.downloadTask(with: request) { location, response, error in
             defer { self.done.signal() }
             guard error == nil, let location = location, let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode), http.url?.scheme == "https" else { return }
+            guard let length = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  Int64(length) <= limit else { return }
             let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             do {
                 try FileManager.default.moveItem(at: location, to: target)
@@ -21,8 +27,8 @@ private final class DownloadResult {
         }
         task.resume()
         while done.wait(timeout: .now() + 0.2) == .timedOut {
-            if task.countOfBytesReceived > 512 * 1024 * 1024 ||
-                !progress.update(received: task.countOfBytesReceived, total: task.countOfBytesExpectedToReceive) {
+            if task.countOfBytesReceived > limit ||
+                progress?.update(received: task.countOfBytesReceived, total: task.countOfBytesExpectedToReceive) == false {
                 task.cancel()
             }
         }
@@ -69,6 +75,13 @@ private final class XzReader: NSObject, PackInput {
 }
 
 extension MetalRenderer {
+    func getText(url: String, headers: [String: String]) -> String? {
+        guard let endpoint = URL(string: url),
+              let file = DownloadResult().fetch(url: endpoint, headers: headers) else { return nil }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return try? String(contentsOf: file, encoding: .utf8)
+    }
+
     func openPack(source: String, progress: PackProgress) -> PackInput? {
         let file: URL
         let downloaded = source.lowercased().hasPrefix("https://")

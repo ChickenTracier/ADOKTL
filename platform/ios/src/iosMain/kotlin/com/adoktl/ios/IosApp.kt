@@ -28,6 +28,7 @@ import com.adoktl.ui.FilePickResult
 import com.adoktl.ui.GameControls
 import com.adoktl.ui.LevelEntry
 import com.adoktl.ui.i18n.LocalStrings
+import com.adoktl.util.IosHttp
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,7 @@ interface IosHost : MetalDriver {
     fun animate(loop: FrameLoop?)
     fun pickLevel(receiver: LevelReceiver)
     fun pickResource(receiver: ResourceReceiver)
+    fun getText(url: String, headers: Map<String, String>): String?
     fun openPack(source: String, progress: PackProgress): PackInput?
 }
 
@@ -73,6 +75,7 @@ interface PackInput {
 }
 
 private fun configureResources(host: IosHost) {
+    IosHttp.get = host::getText
     IosPackIO.stream = stream@{ source, progress, extract ->
         val input = host.openPack(source, PackProgress(progress)) ?: return@stream false
         val reader = object : StreamingTarExtractor.ByteReader {
