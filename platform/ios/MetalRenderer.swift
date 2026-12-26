@@ -1,5 +1,6 @@
 import AdoktlKit
 import MetalKit
+import UIKit
 import UniformTypeIdentifiers
 
 private struct ImageBinding {
@@ -196,7 +197,7 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         for unit in 1...10 { bindTexture(image: white, slot: Int32(unit)) }
     }
 
-    func copyImage(source: Any?, destination: Any?) {
+    func blitImage(source: Any?, destination: Any?) {
         encoder?.endEncoding()
         encoder = nil
         let src = image(source)

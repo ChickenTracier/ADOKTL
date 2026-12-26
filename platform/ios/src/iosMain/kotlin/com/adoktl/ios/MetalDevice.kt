@@ -14,7 +14,7 @@ interface MetalDriver {
     fun pipeline(vertex: String, fragment: String, blend: String, layout: NSData): Any
     fun begin()
     fun pass(target: Any?, clear: Boolean, red: Float, green: Float, blue: Float, alpha: Float)
-    fun copyImage(source: Any?, destination: Any?)
+    fun blitImage(source: Any?, destination: Any?)
     fun bindTexture(image: Any, slot: Int)
     fun draw(state: Any, vertices: Any, indices: Any, instances: Any?, params: NSData, count: Int, copies: Int)
     fun finish()
@@ -129,7 +129,7 @@ internal class MetalDevice(private val driver: MetalDriver) : GfxDevice {
     }
 
     override fun copyRenderTarget(src: GfxRenderTarget?, dst: GfxRenderTarget?) {
-        driver.copyImage((src as Target?)?.colorTexture?.handle, (dst as Target?)?.colorTexture?.handle)
+        driver.blitImage((src as Target?)?.colorTexture?.handle, (dst as Target?)?.colorTexture?.handle)
         bindRenderTarget(active)
     }
 
