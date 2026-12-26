@@ -63,10 +63,58 @@ final class ChartZip: NSObject, ChartFolder {
         self.entries = entries
     }
 
-    func readAsset(relativePath: String) -> Data? {
-        guard let path = Self.relative(relativePath), let entry = entries[prefix + path],
-              let bytes = provider.readAsset(relativePath: file) else { return nil }
+    private func lookup(_ path: String) -> Entry? {
+        if let exact = entries[path] { return exact }
+        let normalized = path.precomposedStringWithCanonicalMapping.lowercased()
+        return entries.first { $0.key.precomposedStringWithCanonicalMapping.lowercased() == normalized }?.value
+    }
+
+    private func unpack(_ entry: Entry) -> Data? {
+        guard let bytes = provider.readAsset(relativePath: file) else { return nil }
         return entry.read(bytes)
+    }
+
+    private func resolve(_ relativePath: String) -> Entry? {
+        let name = relativePath.replacingOccurrences(of: "\\", with: "/")
+        guard !name.isEmpty, !name.hasPrefix("/"), !name.contains(":"), !name.contains("\0") else { return nil }
+        // A chart in a subdirectory may reference assets in a sibling inside the ZIP.
+        var parts = prefix.split(separator: "/")
+        for part in name.split(separator: "/") where part != "." {
+            if part == ".." {
+                guard !parts.isEmpty else { return nil }
+                parts.removeLast()
+            } else {
+                parts.append(part)
+            }
+        }
+        if let entry = lookup(parts.joined(separator: "/")) { return entry }
+        guard let path = Self.relative(name) else { return nil }
+        if let entry = lookup(path) { return entry }
+        let suffix = "/" + path.lowercased()
+        let matches = entries.filter { $0.key.lowercased().hasSuffix(suffix) }
+        return matches.count == 1 ? matches.first?.value : nil
+    }
+
+    func readAsset(relativePath: String) -> Data? {
+        guard let entry = resolve(relativePath) else { return nil }
+        return unpack(entry)
+    }
+
+    func readSong(filename: String, title: String) -> Data? {
+        if let exact = readAsset(relativePath: filename) { return exact }
+        let audio = entries.keys.filter { key in
+            ["ogg", "mp3", "m4a", "wav", "aac", "flac", "caf"].contains((key as NSString).pathExtension.lowercased())
+        }
+        let name = (filename.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        let local = audio.filter { ($0 as NSString).deletingLastPathComponent == String(prefix.dropLast()) }
+        let matches = audio.filter { !name.isEmpty && ($0 as NSString).lastPathComponent.caseInsensitiveCompare(name) == .orderedSame }
+        let byTitle = local.filter {
+            (($0 as NSString).lastPathComponent as NSString).deletingPathExtension.caseInsensitiveCompare(title) == .orderedSame
+        }
+        for candidates in [matches, byTitle, local, audio] where candidates.count == 1 {
+            if let entry = entries[candidates[0]] { return unpack(entry) }
+        }
+        return nil
     }
 
     private static func relative(_ name: String) -> String? {

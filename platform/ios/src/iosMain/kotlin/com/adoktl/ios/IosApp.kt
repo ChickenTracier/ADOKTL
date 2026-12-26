@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.viewinterop.UIKitView
 import androidx.compose.ui.window.ComposeUIViewController
+import com.adoktl.audio.HitsoundType
 import com.adoktl.level.LevelParser
 import com.adoktl.play.LevelLoadCoordinator
 import com.adoktl.play.LevelPlayer
@@ -31,10 +32,13 @@ import com.adoktl.ui.i18n.LocalStrings
 import com.adoktl.util.IosHttp
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
 import platform.Foundation.NSData
+import platform.Foundation.create
 import platform.posix.memcpy
 import platform.UIKit.UIView
 import platform.UIKit.UIViewController
@@ -53,9 +57,13 @@ interface SongTrack {
 
 interface IosHost : MetalDriver {
     fun makeTrack(bytes: NSData, speed: Double, gain: Double, delay: Double): SongTrack?
+    fun prepareHit(key: String, bytes: NSData)
+    fun playHit(key: String, gain: Double)
+    fun clearHits()
     fun surface(): UIView
     fun animate(loop: FrameLoop?)
     fun pickLevel(receiver: LevelReceiver, folderOnly: Boolean)
+    fun openLocalLevels(receiver: LevelReceiver)
     fun pickResource(receiver: ResourceReceiver)
     fun getText(url: String, headers: Map<String, String>): String?
     fun openPack(source: String, progress: PackProgress): PackInput?
@@ -109,6 +117,7 @@ private fun configureResources(host: IosHost) {
 
 interface ChartFolder {
     fun readAsset(relativePath: String): NSData?
+    fun readSong(filename: String, title: String): NSData?
 }
 
 class LevelReceiver internal constructor(
@@ -167,7 +176,7 @@ fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
             val strings = LocalStrings.current
             val busy = remember { mutableStateOf(false) }
             val message = remember { mutableStateOf<String?>(null) }
-            fun open(folderOnly: Boolean) {
+            fun open(folderOnly: Boolean, local: Boolean = false) {
                 if (busy.value) return
                 busy.value = true
                 message.value = null
@@ -175,10 +184,13 @@ fun mainController(host: IosHost): UIViewController = ComposeUIViewController {
                     busy.value = working
                     message.value = text
                 }, strings.stageReadingFile, strings.errorFailedOpenFile, strings.levelsFoundCount(0))
-                host.pickLevel(receiver, folderOnly)
+                if (local) host.openLocalLevels(receiver) else host.pickLevel(receiver, folderOnly)
             }
             Button(onClick = { open(true) }, enabled = !busy.value) {
                 Text(strings.browseFolder)
+            }
+            Button(onClick = { open(true, local = true) }, enabled = !busy.value) {
+                Text(strings.browseFolder + " · ADOKTL")
             }
             Button(onClick = { open(false) }, enabled = !busy.value) {
                 Text(strings.selectAdofaiFile + " (.adofai / ZIP)")
@@ -208,6 +220,7 @@ private class Session(private val host: IosHost, json: String, private val contr
     private val player = LevelPlayer(LevelParser.parse(json))
     private var lastTime = 0.0
     private var track: SongTrack? = null
+    private val samples = mutableMapOf<String, String>()
     private var clockStart: Long? = null
     private var audioStart = 0L
     private var scrubbing = false
@@ -245,12 +258,20 @@ private class Session(private val host: IosHost, json: String, private val contr
         renderer.setAssets(loadAssets(device, folder, player.requiredImages))
         val level = player.level
         val settings = level.settings
-        val song = settings.songFilename.trim()
-        if (folder != null && song.isNotEmpty()) {
-            val data = withContext(Dispatchers.Default) { folder.readAsset(song) }
-            if (data != null) {
+        if (folder != null) {
+            track = withContext(Dispatchers.Default) {
+                val data = folder.readSong(settings.songFilename.trim(), settings.song.trim()) ?: return@withContext null
                 val delay = LevelLoadCoordinator.computeSyncTiming(level, player.chart).first
-                track = host.makeTrack(data, settings.pitch / 100.0, settings.volume / 100.0, delay)
+                host.makeTrack(data, settings.pitch / 100.0, settings.volume / 100.0, delay)
+            }
+        }
+        for (type in player.hitEventsForSynthesis().map { it.type }.distinct()) {
+            val key = if (type.startsWith("snd")) type else HitsoundType.fromString(type).key
+            samples[type] = key
+            if (key.isBlank() || '/' in key) continue
+            val wav = ResourcePackManager.openAssetBytes("sounds/$key.wav") ?: continue
+            if (wav.isNotEmpty()) wav.usePinned {
+                host.prepareHit(key, NSData.create(bytes = it.addressOf(0), length = wav.size.toULong()))
             }
         }
         player.start()
@@ -290,6 +311,12 @@ private class Session(private val host: IosHost, json: String, private val contr
         lastTime = timestamp
         if (!scrubbing && player.state == PlayState.PLAYING) advance(dt, timestamp)
         val snapshot = player.snapshot(dt, viewportAspect = width.toDouble() / height)
+        if (controls.appSettings.hitsoundEnabled && !scrubbing) {
+            for (hit in snapshot.hits) {
+                val key = samples[hit.type] ?: continue
+                if (key.isNotEmpty() && hit.volume > 0.0) host.playHit(key, hit.volume)
+            }
+        }
         renderer.beginFrame(width, height, snapshot.background)
         renderer.render(snapshot)
         renderer.endFrame()
@@ -298,6 +325,7 @@ private class Session(private val host: IosHost, json: String, private val contr
     fun close() {
         resetClock()
         track = null
+        host.clearHits()
         controls.togglePause = {}
         controls.restart = {}
         controls.seekTo = { _, _ -> }
@@ -307,15 +335,13 @@ private class Session(private val host: IosHost, json: String, private val contr
     }
 }
 
+@OptIn(ExperimentalEncodingApi::class)
 private suspend fun loadAssets(
     device: GfxDevice,
     folder: ChartFolder?,
     images: List<String>
 ): SceneAssets {
-    fun decode(bytes: ByteArray, repeat: Boolean): GfxTexture {
-        val image = Image.makeFromEncoded(bytes).toComposeImageBitmap()
-        val pixels = IntArray(image.width * image.height)
-        image.readPixels(pixels)
+    fun upload(pixels: IntArray, desc: GfxTextureDesc): GfxTexture {
         val rgba = ByteArray(pixels.size * 4)
         pixels.forEachIndexed { i, argb ->
             rgba[i * 4] = (argb ushr 16).toByte()
@@ -323,7 +349,28 @@ private suspend fun loadAssets(
             rgba[i * 4 + 2] = argb.toByte()
             rgba[i * 4 + 3] = (argb ushr 24).toByte()
         }
-        return device.createTexture(GfxTextureDesc(image.width, image.height, clampToEdge = !repeat), rgba)
+        return device.createTexture(desc, rgba)
+    }
+
+    fun decode(bytes: ByteArray, repeat: Boolean, flipY: Boolean = true): GfxTexture {
+        val image = Image.makeFromEncoded(bytes).toComposeImageBitmap()
+        val pixels = IntArray(image.width * image.height)
+        image.readPixels(pixels)
+        if (flipY) {
+            // The shared scene shaders use bottom-origin UVs. Edge strips are authored top-down.
+            for (y in 0 until image.height / 2) {
+                val top = y * image.width
+                val bottom = (image.height - 1 - y) * image.width
+                for (x in 0 until image.width) {
+                    val first = pixels[top + x]
+                    pixels[top + x] = pixels[bottom + x]
+                    pixels[bottom + x] = first
+                }
+            }
+        }
+        val desc = if (flipY) GfxTextureDesc(image.width, image.height, clampToEdge = !repeat)
+            else GfxTextureDesc(image.width, image.height, GfxTextureFormat.RGBA8)
+        return upload(pixels, desc)
     }
 
     fun png(path: String, repeat: Boolean = false): GfxTexture? {
@@ -331,17 +378,46 @@ private suspend fun loadAssets(
         return decode(bytes, repeat)
     }
 
+    fun icons(path: String, outline: Boolean): GfxTexture? {
+        val bytes = ResourcePackManager.openAssetBytes("assets/tile/$path") ?: return null
+        val image = Image.makeFromEncoded(bytes).toComposeImageBitmap()
+        val pixels = IntArray(image.width * image.height)
+        image.readPixels(pixels)
+        val side = image.width * TileIcons.columns
+        val grid = TileIcons.pack(pixels, image.width, outline)
+        return upload(grid, GfxTextureDesc(side, side, GfxTextureFormat.RGBA8))
+    }
+
     val planets = buildMap<Int, GfxTexture> {
         png("planets/planet_red.png")?.let { put(0, it) }
         png("planets/planet_blue.png")?.let { put(1, it) }
     }
+    fun embedded(path: String): Map<String, GfxTexture> {
+        val json = ResourcePackManager.openAssetBytes("assets/$path")?.decodeToString() ?: return emptyMap()
+        val pattern = Regex("""(?:"([^"]+)"\s*:\s*)?"data:image/png;base64,([^"]+)"""")
+        return buildMap {
+            for (match in pattern.findAll(json)) {
+                val key = match.groupValues[1]
+                val texture = runCatching {
+                    decode(Base64.Default.decode(match.groupValues[2]), false, flipY = key.isEmpty())
+                }.getOrNull()
+                if (texture != null) put(key, texture)
+            }
+        }
+    }
+
     return SceneAssets(
+        holdTexture = embedded("hold/hold_texture.json")[""],
+        trackEdgeTextures = embedded("tile/track-edge.json"),
         tileTexture = png("tile/tile_cracks.png", true),
         perlinTexture = png("tile/perlin.png", true),
         gemTexture = png("tile/gem_floorMesh.png"),
         floorGlowTexture = png("tile/floor-top-glow.png"),
-        iconAtlas = png("tile/tile_icons.png"),
-        iconOutlineAtlas = png("tile/tile_icon_outlines.png"),
+        iconAtlas = icons("tile_icons.png", false),
+        iconAtlasCols = TileIcons.columns,
+        iconAtlasRows = TileIcons.columns,
+        iconSize = 0.52f,
+        iconOutlineAtlas = icons("tile_icon_outlines.png", true),
         decorationTextures = images.map { path ->
             val bytes = withContext(Dispatchers.Default) {
                 val data = folder?.readAsset(path) ?: return@withContext null

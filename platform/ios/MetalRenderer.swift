@@ -29,8 +29,13 @@ private final class LevelSong: NSObject, SongTrack {
         let position = max(0, elapsed - delay) * Double(audio.rate)
         guard position < audio.duration else { return }
         audio.currentTime = position
+        audio.prepareToPlay()
         scheduledTime = audio.deviceCurrentTime + max(0, delay - elapsed)
-        audio.play(atTime: scheduledTime)
+        if elapsed < delay {
+            audio.play(atTime: scheduledTime)
+        } else {
+            audio.play()
+        }
     }
 
     func halt() { audio.stop() }
@@ -66,13 +71,26 @@ private final class PickedFolder: NSObject, ChartFolder {
         if let error = failure { throw error }
     }
 
+    func readSong(filename: String, title: String) -> Data? {
+        guard !singleFile else { return nil }
+        if !filename.isEmpty, let exact = readAsset(relativePath: filename) { return exact }
+        let scoped = root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory,
+            includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+        let audio = files.filter { ["ogg", "mp3", "m4a", "wav", "aac", "flac", "caf"].contains($0.pathExtension.lowercased()) }
+        let matches = audio.filter { $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(title) == .orderedSame }
+        let candidates = matches.count == 1 ? matches : audio
+        guard candidates.count == 1 else { return nil }
+        return readAsset(relativePath: candidates[0].lastPathComponent)
+    }
+
     func readAsset(relativePath: String) -> Data? {
         let path = relativePath.replacingOccurrences(of: "\\", with: "/")
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0"),
               !path.contains(":"), !path.split(separator: "/").contains("..") else { return nil }
-        let file = directory.appendingPathComponent(path)
-        // A copied document grants access to the archive itself, never to siblings.
-        if singleFile && file.standardizedFileURL != root.standardizedFileURL { return nil }
+        if singleFile && path != root.lastPathComponent { return nil }
+        let file = singleFile ? root : directory.appendingPathComponent(path)
         let scoped = !singleFile && root.startAccessingSecurityScopedResource()
         defer { if scoped { root.stopAccessingSecurityScopedResource() } }
         let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
@@ -182,14 +200,72 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
     private lazy var white = texture(width: 1, height: 1, pixels: Data(repeating: 255, count: 4),
                                      format: "RGBA8", linear: true, clamp: true) as! ImageBinding
     private var loop: FrameLoop?
+    private var hits = [String: [AVAudioPlayer]]()
+
+    private nonisolated func activatePlayback() throws {
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback {
+            try session.setCategory(.playback, mode: .default)
+        }
+        try session.setActive(true)
+    }
+
+    func prepareHit(key: String, bytes: Data) {
+        guard hits[key] == nil else { return }
+        do {
+            try activatePlayback()
+            let sample = try AVAudioPlayer(data: bytes)
+            sample.prepareToPlay()
+            hits[key] = [sample]
+        } catch {
+            NSLog("ADOKTL hit %@: %@", key, error.localizedDescription)
+        }
+    }
+
+    func playHit(key: String, gain: Double) {
+        guard var pool = hits[key], let first = pool.first else { return }
+        let voice: AVAudioPlayer
+        if let idle = pool.first(where: { !$0.isPlaying }) {
+            voice = idle
+        } else if pool.count < 6, let extra = try? AVAudioPlayer(data: first.data ?? Data()) {
+            pool.append(extra)
+            hits[key] = pool
+            voice = extra
+        } else {
+            voice = first
+        }
+        voice.currentTime = 0
+        voice.volume = Float(min(1, max(0, gain)))
+        voice.play()
+    }
+
+    func clearHits() {
+        for voices in hits.values { for voice in voices { voice.stop() } }
+        hits.removeAll()
+    }
     private var receiver: LevelReceiver?
     private var pickingFolder = false
     private var resourceReceiver: ResourceReceiver?
     weak var presenter: UIViewController?
 
-    func makeTrack(bytes: Data, speed: Double, gain: Double, delay: Double) -> SongTrack? {
+    nonisolated func makeTrack(bytes: Data, speed: Double, gain: Double, delay: Double) -> SongTrack? {
         do {
-            return try LevelSong(data: bytes, speed: speed, gain: gain, delay: delay)
+            try activatePlayback()
+            let data: Data
+            if bytes.starts(with: "OggS".utf8) {
+                var length: Int32 = 0
+                let pcm = bytes.withUnsafeBytes { buffer in
+                    ADOKTLDecodeVorbis(buffer.bindMemory(to: UInt8.self).baseAddress, Int32(buffer.count), &length)
+                }
+                guard let pcm = pcm else {
+                    NSLog("ADOKTL: invalid or unsupported Ogg Vorbis stream")
+                    return nil
+                }
+                data = Data(bytesNoCopy: pcm, count: Int(length), deallocator: .free)
+            } else {
+                data = bytes
+            }
+            return try LevelSong(data: data, speed: speed, gain: gain, delay: delay)
         } catch {
             NSLog("ADOKTL audio: %@", error.localizedDescription)
             return nil
@@ -220,6 +296,18 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         presenter.present(picker, animated: true)
     }
 
+    // The app's own Files directory does not need a system Open confirmation.
+    func openLocalLevels(receiver: LevelReceiver) {
+        guard let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            receiver.finish(found: true, issue: nil)
+            return
+        }
+        receiver.scanning()
+        DispatchQueue.global(qos: .userInitiated).async {
+            PickedFolder.scan(folder, folderOnly: true, receiver: receiver)
+        }
+    }
+
     func pickLevel(receiver: LevelReceiver, folderOnly: Bool) {
         guard let presenter = presenter, presenter.presentedViewController == nil else {
             receiver.finish(found: true, issue: nil)
@@ -228,9 +316,14 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         self.receiver = receiver
         pickingFolder = folderOnly
         // Folder access is in place. Import a standalone chart or ZIP into the app's sandbox.
-        let chart = UTType(filenameExtension: "adofai") ?? .data
-        let types: [UTType] = folderOnly ? [.folder] : [.zip, chart]
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: !folderOnly)
+        let picker: UIDocumentPickerViewController
+        if folderOnly {
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        } else {
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip, .data], asCopy: true)
+        }
+        picker.modalPresentationStyle = .fullScreen
+        picker.shouldShowFileExtensions = true
         picker.allowsMultipleSelection = false
         picker.delegate = self
         presenter.present(picker, animated: true)
@@ -240,6 +333,10 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
         receiver?.cancel()
         receiver = nil
         resourceReceiver = nil
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentAt url: URL) {
+        documentPicker(controller, didPickDocumentsAt: [url])
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -255,13 +352,20 @@ final class MetalRenderer: NSObject, IosHost, MTKViewDelegate, UIDocumentPickerD
             return
         }
         let folderOnly = pickingFolder
-        selection.scanning()
-        if controller.presentingViewController != nil && !controller.isBeingDismissed {
-            controller.dismiss(animated: true)
+        let start = {
+            selection.scanning()
+            DispatchQueue.global(qos: .userInitiated).async {
+                PickedFolder.scan(url, folderOnly: folderOnly, receiver: selection)
+            }
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            PickedFolder.scan(url, folderOnly: folderOnly, receiver: selection)
+        // Dismiss the exact picker, not the Compose presenter. Keep the selection alive through the transition.
+        if controller.isBeingDismissed, let transition = controller.transitionCoordinator {
+            if transition.animate(alongsideTransition: nil, completion: { _ in start() }) { return }
+        } else if let presenting = controller.presentingViewController {
+            presenting.dismiss(animated: false, completion: start)
+            return
         }
+        start()
     }
 
     override init() {
