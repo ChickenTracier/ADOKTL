@@ -1,5 +1,8 @@
 package com.adoktl.ui.screens
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -56,7 +59,7 @@ import com.adoktl.ui.theme.AdoktlColors
 import com.adoktl.ui.theme.AdoktlMotion
 import com.adoktl.version.AppVersionInfo
 import com.adoktl.version.BuildVersion
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.roundToInt
 
 /**
@@ -68,7 +71,7 @@ class ResourceTransferController {
     var isWorking by mutableStateOf(false)
     var progress by mutableStateOf<ResourceTransferProgress?>(null)
     var errorMessage by mutableStateOf<String?>(null)
-    private var cancelFlag = AtomicBoolean(false)
+    private var cancelFlag = MutableStateFlow(false)
 
     fun openDownloadPrompt() {
         urlInput = AppVersionInfo.defaultResourcePackUrl()
@@ -85,19 +88,18 @@ class ResourceTransferController {
         showUrlDialog = false
         errorMessage = null
         isWorking = true
-        val flag = AtomicBoolean(false)
+        val flag = MutableStateFlow(false)
         cancelFlag = flag
         progress = ResourceTransferProgress("downloading", 0L, -1L)
-        Thread({
+        CoroutineScope(Dispatchers.Default).launch {
             try {
                 ResourcePackManager.downloadAndInstall(
                     url = url,
-                    isCancelled = { flag.get() },
+                    isCancelled = { flag.value },
                     onProgress = { p -> progress = p }
                 )
-            } catch (_: InterruptedException) {
-                // Cancelled cleanly
             } catch (t: Throwable) {
+                if (flag.value) return@launch
                 val msg = if (t.message?.contains("Invalid", ignoreCase = true) == true) {
                     invalidMsg
                 } else {
@@ -108,9 +110,6 @@ class ResourceTransferController {
                 isWorking = false
                 progress = null
             }
-        }, "ADOKTL-ResourceDownload").apply {
-            isDaemon = true
-            start()
         }
     }
 
@@ -118,7 +117,7 @@ class ResourceTransferController {
         errorMessage = null
         isWorking = true
         progress = ResourceTransferProgress("installing", 0L, -1L)
-        Thread({
+        CoroutineScope(Dispatchers.Default).launch {
             try {
                 ResourcePackManager.installFromLocalPath(path)
             } catch (t: Throwable) {
@@ -127,14 +126,11 @@ class ResourceTransferController {
                 isWorking = false
                 progress = null
             }
-        }, "ADOKTL-ResourceImport").apply {
-            isDaemon = true
-            start()
         }
     }
 
     fun cancelDownload() {
-        cancelFlag.set(true)
+        cancelFlag.value = true
         isWorking = false
         progress = null
     }

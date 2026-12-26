@@ -21,6 +21,10 @@ kotlin {
     jvm { compilations.all { kotlinOptions.jvmTarget = "17" } }
     androidTarget { compilations.all { kotlinOptions.jvmTarget = "17" } }
 
+    iosArm64()
+    iosSimulatorArm64()
+    applyDefaultHierarchyTemplate()
+
     sourceSets {
         val commonMain by getting {
             kotlin.srcDir(generatedBootstrapI18nDir)

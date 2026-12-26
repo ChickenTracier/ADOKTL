@@ -53,6 +53,10 @@ kotlin {
     linuxX64()
     mingwX64()
 
+    iosArm64()
+    iosSimulatorArm64()
+    applyDefaultHierarchyTemplate()
+
     sourceSets {
         val commonMain by getting {
             kotlin.srcDir(generatedVersionDir)

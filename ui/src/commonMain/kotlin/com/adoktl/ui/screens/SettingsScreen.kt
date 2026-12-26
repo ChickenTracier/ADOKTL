@@ -1,5 +1,8 @@
 package com.adoktl.ui.screens
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -132,11 +135,8 @@ fun SettingsScreen(
     fun triggerUpdateCheck() {
         if (updateState is UpdateCheckResult.Checking) return
         updateState = UpdateCheckResult.Checking
-        Thread({
+        CoroutineScope(Dispatchers.Default).launch {
             updateState = UpdateChecker.checkSync(BuildVersion.CURRENT)
-        }, "ADOKTL-UpdateCheck").apply {
-            isDaemon = true
-            start()
         }
     }
 
@@ -340,7 +340,7 @@ fun SettingsScreen(
                                             CardGroupIcon(Icons.Default.Palette, containerColor = primaryBg, contentColor = primaryFg)
                                         },
                                         trailingContent = { NavigationChevron() },
-                                        supportingContent = { Text("$languageSummary · $colorModeSummary") }
+                                        supportingContent = { Text("$languageSummary 路 $colorModeSummary") }
                                     ) {
                                         Text(strings.sectionGeneral)
                                     }
@@ -357,7 +357,7 @@ fun SettingsScreen(
                                             CardGroupIcon(Icons.Default.Memory, containerColor = secondaryBg, contentColor = secondaryFg)
                                         },
                                         trailingContent = { NavigationChevron() },
-                                        supportingContent = { Text("$rendererSummary · $pipelineSummary · $framerateSummary") }
+                                        supportingContent = { Text("$rendererSummary 路 $pipelineSummary 路 $framerateSummary") }
                                     ) {
                                         Text(strings.sectionRendering)
                                     }
@@ -380,7 +380,7 @@ fun SettingsScreen(
                                                 }
                                                 if (settings.showStats) add(strings.fpsHudTitle)
                                             }
-                                            if (parts.isNotEmpty()) Text(parts.joinToString(" · "))
+                                            if (parts.isNotEmpty()) Text(parts.joinToString(" 路 "))
                                         }
                                     ) {
                                         Text(strings.sectionVisualTrail)
@@ -457,7 +457,7 @@ fun SettingsScreen(
                                         },
                                         trailingContent = { NavigationChevron() },
                                         supportingContent = {
-                                            Text("${BuildVersion.DISPLAY_VERSION} · $channelSummary · $variantSummary")
+                                            Text("${BuildVersion.DISPLAY_VERSION} 路 $channelSummary 路 $variantSummary")
                                         }
                                     ) {
                                         Text(strings.sectionAbout)
@@ -912,7 +912,7 @@ fun SettingsScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    CardGroupBadge(text = "${BuildVersion.DISPLAY_VERSION} · $channelSummary")
+                                    CardGroupBadge(text = "${BuildVersion.DISPLAY_VERSION} 路 $channelSummary")
                                 }
                             }
 
@@ -924,7 +924,7 @@ fun SettingsScreen(
                                         leadingContent = { CardGroupIcon(Icons.Default.NewReleases, containerColor = badgeBg, contentColor = badgeFg) },
                                         headlineContent = { Text(strings.versionTitle) },
                                         supportingContent = {
-                                            Text("${BuildVersion.DISPLAY_VERSION} · $channelSummary · $variantSummary")
+                                            Text("${BuildVersion.DISPLAY_VERSION} 路 $channelSummary 路 $variantSummary")
                                         },
                                         trailingContent = {
                                             CardGroupBadge(text = BuildVersion.DISPLAY_VERSION)
